@@ -20,6 +20,16 @@
       "category": "entertainment",
       "versions": [
         {
+          "version": "1.30",
+          "buildVersion": "428",
+          "date": "2026-12-29T05:37:47Z",
+          "downloadURL": "https://github.com/YoWenhow/Ehako/releases/download/build428/Ehako-1.30-Build428-unsigned.ipa",
+          "size": 43846762,
+          "minOSVersion": "27.0",
+          "sha256": "2756c1d2906438c9f2c7c8487705c5c14285ccec8b7980eb40a60994a64d7a98",
+          "localizedDescription": "## 更新内容\n\n- 下载搜索时保留顶部操作，可以直接选择和批量处理匹配的下载，包括屏幕外的结果。确认删除前会复核任务是否已移出当前范围。\n- 减少切换标签页和刷新下载进度时的卡顿。返回本地收藏或阅读历史时，保留有效的搜索结果并更新续读位置。\n- 下载选项展开后，选中项左侧显示勾选标记。下载列表分开显示阅读位置和传输进度，修正 CBZ 文件大小显示跳变。\n- 改进归档下载完成后的文件校验，以及在线阅读时同一页切换图片来源的处理。\n- 切换账号时清除上个账号的搜索草稿。评论草稿保存失败时保留正在编辑的文字，并提示保存失败。\n- 优化长列表的屏蔽规则和标签翻译。收藏与历史列表会区分正在加载、没有匹配结果和全部被规则隐藏。"
+        },
+        {
           "version": "1.20",
           "buildVersion": "421",
           "date": "2026-12-26T16:28:54Z",
@@ -37,11 +47,11 @@
           "NSPhotoLibraryAddUsageDescription": "仅在你点击保存当前页时，将该图片添加到相册。"
         }
       },
-      "version": "1.20",
-      "versionDate": "2026-12-26T16:28:54Z",
-      "downloadURL": "https://github.com/YoWenhow/Ehako/releases/download/build421/Ehako-1.20-Build421-unsigned.ipa",
-      "size": 43187810,
-      "versionDescription": "## 更新内容\n\n- 项目更名为 Ehako（えはこ），保留 EH 图标。因技术架构调整，旧版无法直接更新，请重新安装。\n- 支持本地历史搜索和下载筛选。在列表查看阅读进度，使用快速搜索接续浏览。\n- 登录后自动同步账号资料，需要手动验证时使用「论坛验证」。改进请求错误处理，阅读器支持多帧 GIF 与 WebP。\n- 新任务默认仍保存独立图片。可为新下载选择 CBZ，也可在本机将已有下载转为 CBZ 或还原为独立图片。"
+      "version": "1.30",
+      "versionDate": "2026-12-29T05:37:47Z",
+      "downloadURL": "https://github.com/YoWenhow/Ehako/releases/download/build428/Ehako-1.30-Build428-unsigned.ipa",
+      "size": 43846762,
+      "versionDescription": "## 更新内容\n\n- 下载搜索时保留顶部操作，可以直接选择和批量处理匹配的下载，包括屏幕外的结果。确认删除前会复核任务是否已移出当前范围。\n- 减少切换标签页和刷新下载进度时的卡顿。返回本地收藏或阅读历史时，保留有效的搜索结果并更新续读位置。\n- 下载选项展开后，选中项左侧显示勾选标记。下载列表分开显示阅读位置和传输进度，修正 CBZ 文件大小显示跳变。\n- 改进归档下载完成后的文件校验，以及在线阅读时同一页切换图片来源的处理。\n- 切换账号时清除上个账号的搜索草稿。评论草稿保存失败时保留正在编辑的文字，并提示保存失败。\n- 优化长列表的屏蔽规则和标签翻译。收藏与历史列表会区分正在加载、没有匹配结果和全部被规则隐藏。"
     }
   ]
 }
