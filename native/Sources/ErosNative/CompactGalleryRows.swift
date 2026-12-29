@@ -210,42 +210,16 @@ struct CompactDownloadRow: View {
                         if let rating = item.summary.rating { GalleryStars(rating: rating) }
                     }
                     Spacer(minLength: 0)
-                    VStack(alignment: .trailing, spacing: 3) {
-                        Text(status).font(.caption).foregroundStyle(item.state == .failed ? .red : .secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                        if item.sourceKind == .archive && item.state == .failed {
-                            Text("点击查看失败原因").font(.caption2).foregroundStyle(.orange)
-                        }
-                        if item.state == .downloading {
-                            TimelineView(.periodic(from:.now,by:0.5)) { _ in
-                                let speed=TransferProgress.shared.snapshot(owner:.download(StorageScope(accountID:scope.storage.accountID,site:item.summary.reference.key.site),item.jobID)).bytesPerSecond
-                                Text(ByteCountFormatter.string(fromByteCount:Int64(speed),countStyle:.file)+"/s").font(.caption2).monospacedDigit().foregroundStyle(.secondary)
-                            }
-                        }
-                        if item.addedAt != nil {
-                            Text(DownloadMetadataPresentation.timestamp(item.addedAt)).font(.caption2).foregroundStyle(.secondary)
-                        }
-                    }.multilineTextAlignment(.trailing)
+                    transferLabels
                 }
-                if item.sourceKind == .archive && item.state == .downloading {
-                    ArchiveByteProgressBar(owner:.download(StorageScope(accountID:scope.storage.accountID,
-                        site:item.summary.reference.key.site),item.jobID))
-                } else if item.sourceKind == .archive && item.state == .completed {
-                    HStack(spacing:6) {
-                        ProgressView(value:1,total:1).progressViewStyle(.linear).tint(.green)
-                        Text("100%").font(.caption2).monospacedDigit().foregroundStyle(.secondary)
-                    }.accessibilityElement(children:.ignore)
-                        .accessibilityLabel("归档文件下载完成")
-                        .accessibilityValue("100%")
-                } else if item.state != .completed && item.sourceKind == .pages {
-                    ProgressView(value: Double(item.state == .completed && item.progressTotal == 0 ? 1 : item.completedPages.value), total: Double(max(1, item.progressTotal)))
-                }
+                transferProgress
             }.frame(minHeight: 150, alignment: .topLeading).frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .allowsHitTesting(!selecting)
             .accessibilityHidden(selecting)
             .accessibilityLabel((item.sourceKind == .archive && item.state == .failed ? "查看归档失败原因：" : "继续离线阅读：") + (item.sourceKind == .archive ? "归档，" : (item.variant == .original ? "原图，" : "")) + title + readingLabel)
+            .accessibilityValue(Text(verbatim: "下载状态，" + status))
             if !selecting {
                 VStack {
                     Spacer(minLength:0)
@@ -274,8 +248,49 @@ struct CompactDownloadRow: View {
         .accessibilityElement(children: selecting ? .ignore : .contain)
         .accessibilityLabel(Text(verbatim: title), isEnabled: selecting)
     }
+    private var transferOwner: TransferOwner {
+        .download(StorageScope(accountID: scope.storage.accountID, site: item.summary.reference.key.site), item.jobID)
+    }
+
+    private var transferLabels: some View {
+        VStack(alignment: .trailing, spacing: 3) {
+            Text(status).font(.caption).foregroundStyle(item.state == .failed ? Color.red : Color.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            if item.sourceKind == .archive && item.state == .failed {
+                Text("点击查看失败原因").font(.caption2).foregroundStyle(.orange)
+            }
+            if item.state == .downloading {
+                TimelineView(.periodic(from: .now, by: 0.5)) { _ in
+                    let speed = TransferProgress.shared.snapshot(owner: transferOwner).bytesPerSecond
+                    let amount = ByteCountFormatter.string(fromByteCount: Int64(speed), countStyle: .file)
+                    Text(amount + "/s").font(.caption2).monospacedDigit().foregroundStyle(.secondary)
+                }
+            }
+            if item.addedAt != nil {
+                Text(DownloadMetadataPresentation.timestamp(item.addedAt)).font(.caption2).foregroundStyle(.secondary)
+            }
+        }.multilineTextAlignment(.trailing)
+    }
+
+    @ViewBuilder private var transferProgress: some View {
+        if item.sourceKind == .archive && item.state == .downloading {
+            ArchiveByteProgressBar(owner: transferOwner)
+        } else if item.sourceKind == .archive && item.state == .completed {
+            HStack(spacing: 6) {
+                ProgressView(value: 1, total: 1).progressViewStyle(.linear).tint(.green)
+                Text("100%").font(.caption2).monospacedDigit().foregroundStyle(.secondary)
+            }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("归档文件下载完成")
+            .accessibilityValue("100%")
+        } else if item.state != .completed && item.sourceKind == .pages && item.progressTotal > 0 {
+            ProgressView(value: Double(item.completedPages.value), total: Double(item.progressTotal))
+        }
+    }
+
     private var status: String {
         let label = downloadStateLabel(item.state)
+        if item.progressTotal == 0 { return "\(label) · 已屏蔽全部 \(item.skippedPages.value) 页" }
         return "\(label) · \(item.completedPages.value)/\(item.progressTotal) 页" + (item.skippedPages.value > 0 ? " · 屏蔽\(item.skippedPages.value)" : "")
     }
 }

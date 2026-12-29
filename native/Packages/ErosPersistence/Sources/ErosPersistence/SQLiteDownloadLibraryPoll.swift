@@ -25,7 +25,7 @@ public struct DownloadLibraryTargetRead: Sendable {
     public let revision: UInt64?
 }
 extension SQLiteDatabase {
-    /// Scalar-only polling. No gallery/job/page/tag payloads and no filesystem access.
+    /// Only progress columns and the fixed-size CBZ seal. No gallery/job/page/tag payloads or file reads.
     public func pollDownloadLibrary(account: AccountID) throws -> DownloadLibraryPoll {
         let token = try downloadLibraryChangeToken(account: account)
         let owner: [SQLValue] = [.text(account.value.uuidString)]
@@ -57,9 +57,9 @@ extension SQLiteDatabase {
     }
 
     private func downloadLibraryProgress(owner: [SQLValue]) throws -> [DownloadLibraryProgressRow] {
-        try connection.rows("SELECT j.id,j.state,j.totalPages,(SELECT COUNT(*) FROM download_pages p WHERE p.jobID=j.id AND p.state='completed'),(SELECT COUNT(*) FROM download_pages sp WHERE sp.jobID=j.id AND sp.state='skipped'),(SELECT COALESCE(SUM(p.byteCount),0) FROM download_pages p WHERE p.jobID=j.id) FROM download_jobs j JOIN download_library_items i ON i.jobID=j.id AND i.account=j.account WHERE j.account=?" + slotVisibilityClause + " ORDER BY j.id",owner).map { row -> DownloadLibraryProgressRow in
-            guard case .text(let raw) = row[0], let id = UUID(uuidString:raw), case .text(let stateRaw) = row[1], let state = DownloadJobState(rawValue:stateRaw), case .integer(let total) = row[2], case .integer(let completed) = row[3], case .integer(let skipped) = row[4], case .integer(let storedBytes) = row[5], storedBytes >= 0, total > 0, skipped <= total, completed <= total - skipped else { throw PersistenceError.corruptRecord }
-            return try DownloadLibraryProgressRow(jobID:id,state:state,completed:NonnegativeCount(Int(completed)),total:NonnegativeCount(Int(total)),storedBytes:NonnegativeCount(Int(storedBytes)),skipped:NonnegativeCount(Int(skipped)))
+        try connection.rows("SELECT j.id,j.state,j.totalPages,(SELECT COUNT(*) FROM download_pages p WHERE p.jobID=j.id AND p.state='completed'),(SELECT COUNT(*) FROM download_pages sp WHERE sp.jobID=j.id AND sp.state='skipped'),\(Self.librarySizeSQL) FROM download_jobs j JOIN download_library_items i ON i.jobID=j.id AND i.account=j.account LEFT JOIN download_media m ON m.jobID=j.id WHERE j.account=?" + slotVisibilityClause + " ORDER BY j.id",owner).map { row -> DownloadLibraryProgressRow in
+            guard case .text(let raw) = row[0], let id = UUID(uuidString:raw), case .text(let stateRaw) = row[1], let state = DownloadJobState(rawValue:stateRaw), case .integer(let total) = row[2], case .integer(let completed) = row[3], case .integer(let skipped) = row[4], total > 0, skipped <= total, completed <= total - skipped else { throw PersistenceError.corruptRecord }
+            return try DownloadLibraryProgressRow(jobID:id,state:state,completed:NonnegativeCount(Int(completed)),total:NonnegativeCount(Int(total)),storedBytes:librarySize(row[5]),skipped:NonnegativeCount(Int(skipped)))
         }
     }
 

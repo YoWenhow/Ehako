@@ -116,14 +116,72 @@ private actor SearchRepository: GalleryRepository {
             if clearDraft { model.clear() } else { model.resetForScopeChange() }
             await repo.release(); await task.value
             XCTAssertNil(model.submittedTerms); XCTAssertTrue(model.results.items.isEmpty)
-            XCTAssertEqual(model.draft, clearDraft ? "" : "old")
+            XCTAssertTrue(model.draft.isEmpty)
             let ex = SessionScope(storage: StorageScope(accountID: scope.storage.accountID, site: .ex), generation: 2)
             model.activate(scope: ex) // The host activates the new session before a keyboard submission.
+            XCTAssertEqual(model.draft, clearDraft ? "" : "old")
             model.draft = "new"; await model.submit(scope: ex)
             XCTAssertEqual(model.results.context?.scope, ex)
             XCTAssertEqual(model.results.items.first?.reference.key.site, .ex)
         }
     }
+    func testSuspendedDraftIsPrivateAndOnlyRestoredForSameOwner() async throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let history = SearchHistoryStore(defaults: defaults)
+        let preferences = SearchFilterPreferences(defaults: defaults)
+        let repo = SearchRepository()
+        let model = SearchViewModel(repository: repo, preferences: preferences, history: history)
+        let other = SessionScope(storage: StorageScope(accountID: AccountID(UUID()), site: .eh), generation: 2)
+        model.activate(scope: scope)
+        model.draft = "未提交的组合输入"
+        let pending = try XCTUnwrap(model.departure(scope: scope))
+        model.resetForScopeChange()
+        model.resetForScopeChange()
+        XCTAssertNil(model.departure(scope: scope))
+        XCTAssertTrue(model.draft.isEmpty)
+        model.activate(scope: scope)
+        XCTAssertEqual(model.draft, pending.text)
+        model.draft = ""
+        model.restore(pending)
+        XCTAssertEqual(model.draft, "")
+        model.draft = "旧草稿"
+        model.resetForScopeChange()
+        model.activate(scope: other)
+        XCTAssertTrue(model.draft.isEmpty)
+        model.restore(pending)
+        XCTAssertFalse(model.validateDraft(scope: other))
+        await model.submit(scope: other)
+        let requests = await repo.requests
+        XCTAssertTrue(requests.isEmpty)
+        XCTAssertTrue(history.load(scope: other.storage, migrateLegacy: false).isEmpty)
+        XCTAssertEqual(try preferences.load(scope: other.storage), SearchFilterSelection())
+        model.activate(scope: scope)
+        model.restore(pending)
+        XCTAssertTrue(model.draft.isEmpty)
+        model.draft = "未激活的新账号也不能保留旧词"
+        model.resetForScopeChange(nextOwner: other.storage.accountID)
+        model.activate(scope: scope)
+        XCTAssertTrue(model.draft.isEmpty)
+    }
+
+    func testDepartureRestoresSystemClearedFieldWithoutReplacingNewEdits() throws {
+        let model = SearchViewModel(repository: SearchRepository())
+        model.activate(scope: scope)
+        model.draft = "日本語"
+        let pending = try XCTUnwrap(model.departure(scope: scope))
+        model.draft = ""
+        model.restore(pending)
+        XCTAssertEqual(model.draft, "日本語")
+        model.draft = "edited"
+        model.restore(pending)
+        XCTAssertEqual(model.draft, "edited")
+        model.clear()
+        model.restore(pending)
+        XCTAssertEqual(model.draft, "")
+    }
+
     func testSearchDoesNotReplaceLibraryFeed() async {
         let repo = SearchRepository(); let search = SearchViewModel(repository: repo); search.activate(scope: scope)
         let library = LibraryViewModel(repository: repo)

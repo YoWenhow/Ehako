@@ -286,6 +286,7 @@ private enum SearchFilterLayout {
     static let tagSpacing = cardMargin / 3
     // The transparent halves of each gap extend the buttons' tap area.
     static let tagHitInset = tagSpacing / 2
+    static let minimumTagHeight: CGFloat = 44
     static let tagAspectRatio: CGFloat = 14.0 / 5.0
 
     static func fontSize(forTagHeight height: CGFloat) -> CGFloat { height * 0.45 }
@@ -338,6 +339,7 @@ struct SearchCategoryTag: View {
                     }
                 }
                 .padding(SearchFilterLayout.tagHitInset)
+                .frame(minHeight: SearchFilterLayout.minimumTagHeight)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -376,7 +378,8 @@ struct SearchCategoryTagGrid: Layout {
     private func cellSize(width: CGFloat) -> CGSize {
         let cellWidth = max(0, width / CGFloat(Self.columns))
         let faceWidth = max(0, cellWidth - SearchFilterLayout.tagSpacing)
-        return CGSize(width: cellWidth, height: faceWidth / SearchFilterLayout.tagAspectRatio + SearchFilterLayout.tagSpacing)
+        let faceAndGap = faceWidth / SearchFilterLayout.tagAspectRatio + SearchFilterLayout.tagSpacing
+        return CGSize(width: cellWidth, height: max(SearchFilterLayout.minimumTagHeight, faceAndGap))
     }
 }
 

@@ -124,7 +124,12 @@ public struct NetworkPolicy: Sendable {
 
     public func validate(_ request: HTTPRequest) throws {
         let media = request.headers.first { $0.key.lowercased() == "accept" }?.value.hasPrefix("image/") == true
-        try validate(request.url,scope: request.scope,allowMedia: media)
+        if request.isReaderOrigin {
+            guard allowHathReaderImages, media, request.method == .get,
+                  HathReaderURL.allowsOriginImage(request.url) else { throw AppError.accessDenied }
+        } else {
+            try validate(request.url, scope: request.scope, allowMedia: media)
+        }
         if (isForumProfile(request.url) || ProfileRecord.validAvatarURL(request.url)), request.method != .get {
             throw AppError.accessDenied
         }
@@ -280,7 +285,14 @@ public struct ResponseClassifier: Sendable {
         try Task.checkCancellation()
         guard response.scope == request.scope, response.requestID == request.id else { throw AppError.staleSession }
         if policy.isLogin(response.finalURL) { throw AppError.authenticationRequired }
-        try policy.validate(response.finalURL,scope: request.scope,allowMedia: kind == .image)
+        if request.isReaderOrigin {
+            guard kind == .image, response.finalURL.absoluteString == request.url.absoluteString else {
+                throw AppError.accessDenied
+            }
+            try policy.validate(request)
+        } else {
+            try policy.validate(response.finalURL, scope: request.scope, allowMedia: kind == .image)
+        }
         if (300...399).contains(response.status), let location = Self.header("location",in: response),
            let target = URL(string: location,relativeTo: response.finalURL)?.absoluteURL, policy.isLogin(target) { throw AppError.authenticationRequired }
         if kind == .imageSearchRedirect, [302, 303].contains(response.status) {
@@ -391,6 +403,7 @@ public struct HTTPClient: Sendable {
     }
     public func send(_ request: HTTPRequest, expecting kind: ResponseKind, retryTransportFailures: Bool = true,
                      retryRateLimits: Bool = true, allowsRetries: Bool = true) async throws -> HTTPResponse {
+        guard !request.isReaderOrigin || kind == .image else { throw AppError.accessDenied }
         try classifier.policy.validate(request)
         var retries = 0
         while true {

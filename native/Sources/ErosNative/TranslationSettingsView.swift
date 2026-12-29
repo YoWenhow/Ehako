@@ -6,6 +6,12 @@ import ErosServices
 @MainActor final class TranslationSettingsModel: ObservableObject {
     static let shared = TranslationSettingsModel()
     @Published private var categorySnapshot: TranslationReadSnapshot?
+    @Published private(set) var listNames: ListTranslationNames?
+    @Published private var preparationFailed = false
+    var downloadCatalog: DownloadFilterInput<String?> {
+        if preparationFailed { return .failed }
+        return categorySnapshot == nil ? .loading : .ready(lookupRevision)
+    }
     var installed: TranslationInstallation? { categorySnapshot?.installation }
     var lookupRevision: String? { installed.map { [$0.hash, $0.illustrationHash ?? ""].joined(separator: ":") } }
     @Published private(set) var candidate: TranslationManifest?
@@ -26,6 +32,8 @@ import ErosServices
         self.storage = storage
         service = nil
         categorySnapshot = nil
+        listNames = nil
+        preparationFailed = false
         candidate = nil
         busy = false
         message = nil
@@ -47,7 +55,10 @@ import ErosServices
             if !busy { try await refresh(storage: storage) }
         } catch is CancellationError {
         } catch {
-            if self.storage === storage { message = "本地词库无法读取，请稍后重试。" }
+            if self.storage === storage {
+                preparationFailed = true
+                message = "本地词库无法读取，请稍后重试。"
+            }
         }
     }
 
@@ -60,10 +71,17 @@ import ErosServices
         try requireCurrentStorage(storage)
         guard let service else { return }
         let previous = installed
-        let snapshot = try await service.store.snapshot(for: TagTranslationPresentation.categoryKeys)
+        let store = await service.store
+        let snapshot = try await store.snapshot(for: TagTranslationPresentation.categoryKeys)
         try Task.checkCancellation()
         try requireCurrentStorage(storage)
         guard installed == previous else { return }
+        if preparationFailed { preparationFailed = false }
+        if snapshot.installation != installed {
+            listNames = snapshot.installation.map { version in
+                ListTranslationNames { keys in try await store.searchNames(for: keys, matching: version) }
+            }
+        }
         if snapshot.installation != installed || snapshot.entries != categorySnapshot?.entries {
             categorySnapshot = snapshot
         }
@@ -79,9 +97,13 @@ import ErosServices
         return try? await store.snapshot(for: keys)
     }
 
-    func downloadNames(_ keys: Set<TagTranslationKey>) async -> [TagTranslationKey: String] {
-        guard !keys.isEmpty, let store = await service?.store else { return [:] }
-        return (try? await store.searchNames(for: keys)) ?? [:]
+    func downloadNames(_ keys: Set<TagTranslationKey>) async throws -> [TagTranslationKey: String] {
+        guard !keys.isEmpty else { return [:] }
+        guard let storage, let version = installed, let store = await service?.store else { throw AppError.cancelled }
+        let names = try await store.searchNames(for: keys, matching: version)
+        try requireCurrentStorage(storage)
+        guard version == installed else { throw CancellationError() }
+        return names
     }
 
     func suggestions(_ text: String) async -> [TagTranslationEntry] {
@@ -218,7 +240,7 @@ struct TranslationSettingsView: View {
                 if let message = model.message { Text(verbatim: message).font(.footnote) }
             }
             Section("来源与许可") {
-                NavigationLink("查看来源于许可") { TranslationSourceAndLicenseView() }
+                NavigationLink("查看来源与许可") { TranslationSourceAndLicenseView() }
             }
         }
         .navigationTitle("标签翻译词库").navigationBarTitleDisplayMode(.inline)

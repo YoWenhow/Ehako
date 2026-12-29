@@ -148,51 +148,87 @@ public struct ArchiveFileInstaller: Sendable {
         try recover(jobID: jobID, expectedPages: expectedPages, allowExtraFiles: publicRoot != nil)
     }
 
-    func recover(jobID: UUID, expectedPages: Int, allowExtraFiles: Bool) throws -> [DownloadPage]? {
+    struct PublicationFailure: Error {
+        let directory: DownloadStorageFiles.DirectoryIdentity
+        let issue: ArchivePublicationIssue
+        let page: PageIndex?
+    }
+
+    func recover(jobID: UUID, expectedPages: Int, allowExtraFiles: Bool,
+                 publication: DownloadStorageFiles.DirectoryIdentity? = nil) throws -> [DownloadPage]? {
         try publicRoot?.check()
-        let directory = published(jobID)
-        guard FileManager.default.fileExists(atPath: directory.path) else { return nil }
-        let values = try directory.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
-        guard values.isDirectory == true, values.isSymbolicLink != true else { throw AppError.accessDenied }
-        let receiptURL = directory.appendingPathComponent("receipt.json")
-        let receiptValues = try receiptURL.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
-        guard receiptValues.isRegularFile == true, receiptValues.isSymbolicLink != true,
-              let receiptBytes = receiptValues.fileSize, receiptBytes > 0, receiptBytes <= Self.maximumReceiptBytes else {
-            throw AppError.unsupportedContent
-        }
-        let receiptData = try StorageDocuments.read(receiptURL, maximumBytes: Self.maximumReceiptBytes)
-        try publicRoot?.checkReceipt(receiptData, job: jobID)
-        let receipt = try JSONDecoder().decode(Receipt.self, from: receiptData)
-        guard receipt.version == 1, receipt.jobID == jobID, expectedPages > 0,
-              receipt.sizes.count == expectedPages, receipt.digests.count == expectedPages else {
-            throw AppError.unsupportedContent
-        }
-        var result: [DownloadPage] = []
-        result.reserveCapacity(expectedPages)
-        for index in 0..<expectedPages {
-            try Task.checkCancellation()
-            let name = "\(index).img"
-            let file = directory.appendingPathComponent(name)
-            let attributes = try file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
-            guard attributes.isRegularFile == true, attributes.isSymbolicLink != true,
-                  receipt.sizes[index] > 0, receipt.sizes[index] <= ImagePipeline.maximumBytes,
-                  attributes.fileSize == receipt.sizes[index] else { throw AppError.unsupportedContent }
-            let data = try StorageDocuments.read(file, maximumBytes: receipt.sizes[index])
-            guard data.count == receipt.sizes[index], Self.digest(data) == receipt.digests[index] else {
+        var issue = ArchivePublicationIssue.directory
+        var page: PageIndex?
+        do {
+            let directory = published(jobID)
+            if let publication {
+                guard try DownloadStorageFiles.DirectoryIdentity.inspect(directory) == publication else {
+                    throw StorageDocumentError.invalidFile
+                }
+            } else if !FileManager.default.fileExists(atPath: directory.path) { return nil }
+            let values = try directory.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+            guard values.isDirectory == true, values.isSymbolicLink != true else { throw AppError.accessDenied }
+            issue = .receipt
+            let receiptURL = directory.appendingPathComponent("receipt.json")
+            let receiptValues = try receiptURL.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
+            guard receiptValues.isRegularFile == true, receiptValues.isSymbolicLink != true,
+                  let receiptBytes = receiptValues.fileSize, receiptBytes > 0, receiptBytes <= Self.maximumReceiptBytes else {
                 throw AppError.unsupportedContent
             }
-            try validate(data)
-            result.append(try DownloadPage(jobID: jobID, index: PageIndex(index), state: .completed,
-                relativePath: RelativePath("\(jobID.uuidString)/\(name)"),
-                size: NonnegativeCount(data.count), contentDigest: receipt.digests[index]))
+            let receiptData = try StorageDocuments.read(receiptURL, maximumBytes: Self.maximumReceiptBytes)
+            try publicRoot?.checkReceipt(receiptData, job: jobID)
+            let receipt = try JSONDecoder().decode(Receipt.self, from: receiptData)
+            guard receipt.version == 1, receipt.jobID == jobID, expectedPages > 0,
+                  receipt.sizes.count == expectedPages, receipt.digests.count == expectedPages else {
+                throw AppError.unsupportedContent
+            }
+            var result: [DownloadPage] = []
+            result.reserveCapacity(expectedPages)
+            for index in 0..<expectedPages {
+                try Task.checkCancellation()
+                let pageIndex = try PageIndex(index)
+                page = pageIndex
+                issue = .read
+                let name = "\(index).img"
+                let file = directory.appendingPathComponent(name)
+                let attributes = try file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
+                guard attributes.isRegularFile == true, attributes.isSymbolicLink != true else {
+                    throw AppError.unsupportedContent
+                }
+                issue = .digest
+                guard receipt.sizes[index] > 0, receipt.sizes[index] <= ImagePipeline.maximumBytes,
+                      attributes.fileSize == receipt.sizes[index] else { throw AppError.unsupportedContent }
+                issue = .read
+                // Manual recovery keeps the ordinary strict file error.
+                let data = try StorageDocuments.read(file, maximumBytes: receipt.sizes[index],
+                                                     reportStatusChange: publication != nil)
+                issue = .digest
+                guard data.count == receipt.sizes[index], Self.digest(data) == receipt.digests[index] else {
+                    throw AppError.unsupportedContent
+                }
+                issue = .image
+                try validate(data)
+                result.append(try DownloadPage(jobID: jobID, index: pageIndex, state: .completed,
+                    relativePath: RelativePath("\(jobID.uuidString)/\(name)"),
+                    size: NonnegativeCount(data.count), contentDigest: receipt.digests[index]))
+            }
+            page = nil
+            issue = .directory
+            if !allowExtraFiles {
+                let actual = Set(try FileManager.default.contentsOfDirectory(atPath: directory.path))
+                let expected = Set(["receipt.json"] + (0..<expectedPages).map { "\($0).img" })
+                guard actual.filter({ !DownloadGalleryInfoStore.isMetadata($0) }) == expected else { throw AppError.unsupportedContent }
+            }
+            if let publication, try DownloadStorageFiles.DirectoryIdentity.inspect(directory) != publication {
+                throw StorageDocumentError.invalidFile
+            }
+            try publicRoot?.check()
+            return result
+        } catch {
+            guard let publication, !(error is CancellationError), !(error is StorageMaintenanceError) else { throw error }
+            if error is StorageDocuments.StatusChanged { issue = .changed }
+            throw PublicationFailure(directory: publication, issue: issue, page: page)
         }
-        if !allowExtraFiles {
-            let actual = Set(try FileManager.default.contentsOfDirectory(atPath: directory.path))
-            let expected = Set(["receipt.json"] + (0..<expectedPages).map { "\($0).img" })
-            guard actual.filter({ !DownloadGalleryInfoStore.isMetadata($0) }) == expected else { throw AppError.unsupportedContent }
-        }
-        try publicRoot?.check()
-        return result
     }
 
     /// Extract, validate and rename each page before publishing the directory.
@@ -206,6 +242,9 @@ public struct ArchiveFileInstaller: Sendable {
         var step: StaticString = "extract"
         do {
             return try importPages(archiveURL, jobID: jobID, expectedPages: expectedPages, step: &step)
+        } catch let failure as PublicationFailure {
+            // The operation service checks the live job before a possible local recheck.
+            throw failure
         } catch {
             AppLog.shared.scheduleOperation(area: "archive", phase: step, outcome: .ended(with: error), request: jobID)
             throw error
@@ -255,7 +294,12 @@ public struct ArchiveFileInstaller: Sendable {
         try Task.checkCancellation()
         let final = published(jobID)
         guard !FileManager.default.fileExists(atPath: final.path) else { throw AppError.accessDenied }
+        var publication: DownloadStorageFiles.DirectoryIdentity?
         if let publicRoot {
+            guard let prepared = try DownloadStorageFiles.DirectoryIdentity.inspect(ready) else {
+                throw StorageDocumentError.invalidFile
+            }
+            publication = prepared
             try publicRoot.rememberReceipt(receiptData, job: jobID)
             try publicRoot.publishArchive(ready, job: jobID)
         } else {
@@ -263,7 +307,8 @@ public struct ArchiveFileInstaller: Sendable {
         }
         step = "verifyPublication"
         // Verify the published location before discarding the staged archive.
-        guard let pages = try recover(jobID: jobID, expectedPages: expectedPages) else {
+        guard let pages = try recover(jobID: jobID, expectedPages: expectedPages, allowExtraFiles: publicRoot != nil,
+                                      publication: publication) else {
             throw AppError.unsupportedContent
         }
         if publicRoot == nil { try? removeStaging(jobID: jobID) }
@@ -275,6 +320,12 @@ public struct ArchiveFileInstaller: Sendable {
     }
 
     func checkPublishedRoot() throws { try publicRoot?.check() }
+
+    func checkPublication(jobID: UUID, directory: DownloadStorageFiles.DirectoryIdentity) throws {
+        guard try DownloadStorageFiles.DirectoryIdentity.inspect(published(jobID)) == directory else {
+            throw PublicationFailure(directory: directory, issue: .directory, page: nil)
+        }
+    }
 
     private static func digest(_ data: Data) -> String {
         var hash = StreamingSHA256()

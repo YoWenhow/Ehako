@@ -903,17 +903,38 @@ public actor ArchiveOperationService {
             phase = .importFiles
             await binding?.advanced(job, phase)
             try await checkExecution(request.scope, job: job, executionScoped: executionScoped)
-            let pages = try await Self.publishStagedArchive(
-                using: installer, archive: checkpoint, jobID: job.id, expectedPages: count.value
-            )
+            let pages: [DownloadPage]
+            var recheckedDirectory: DownloadStorageFiles.DirectoryIdentity?
+            do {
+                pages = try await Self.publishStagedArchive(
+                    using: installer, archive: checkpoint, jobID: job.id, expectedPages: count.value
+                )
+            } catch let first as ArchiveFileInstaller.PublicationFailure {
+                guard first.issue == .changed else { throw first }
+                guard let current = try await database.download(jobID: job.id, scope: active.job.scope),
+                      DownloadExecutionJob(current.job) == job, current.job.state == .downloading else {
+                    throw AppError.staleSession
+                }
+                try await checkExecution(request.scope, job: job, executionScoped: executionScoped)
+                pages = try await Self.recheckPublication(using: installer, jobID: job.id,
+                    expectedPages: count.value, directory: first.directory)
+                recheckedDirectory = first.directory
+                AppLog.shared.scheduleOperation(area: "archive", phase: "verifyPublication",
+                    outcome: .recovered(first.issue.diagnostic), request: job.id, pageIndex: first.page)
+            }
             try await checkExecution(request.scope, job: job, executionScoped: executionScoped)
             phase = .completion
             await binding?.advanced(job, phase)
             try await checkExecution(request.scope, job: job, executionScoped: executionScoped)
             let completed = try await complete(snapshot:active,pages:pages,operation:operation,
-                                               scope:request.scope,database:database, executionScoped: executionScoped)
+                                               scope:request.scope,database:database, executionScoped: executionScoped,
+                                               recheckedDirectory: recheckedDirectory)
             return (completed, result, active.job)
         } catch {
+            if let failure = error as? ArchiveFileInstaller.PublicationFailure {
+                AppLog.shared.scheduleOperation(area: "archive", phase: "verifyPublication",
+                    outcome: .failed(failure.issue.diagnostic), request: job.id, pageIndex: failure.page)
+            }
             // The reopened generation reconciles the journal and retained staging.
             if storageLease?.isActive == false { throw error }
             let interrupted = Task.isCancelled || error is CancellationError || (error as? AppError) == .staleSession
@@ -958,7 +979,21 @@ public actor ArchiveOperationService {
         try installer.publish(archiveURL: archive, jobID: jobID, expectedPages: expectedPages)
     }
 
+    @concurrent
+    private static func recheckPublication(using installer: ArchiveFileInstaller, jobID: UUID,
+                                           expectedPages: Int, directory: DownloadStorageFiles.DirectoryIdentity) async throws -> [DownloadPage] {
+        try Task.checkCancellation()
+        guard let pages = try installer.recover(jobID: jobID, expectedPages: expectedPages,
+                                                allowExtraFiles: true, publication: directory) else {
+            throw AppError.unsupportedContent
+        }
+        return pages
+    }
+
     private static func transferIssue(_ error: any Error, phase: ArchiveTransferPhase) -> ArchiveTransferIssue {
+        if let failure = error as? ArchiveFileInstaller.PublicationFailure {
+            return ArchiveTransferIssue(phase: .importFiles, reason: .invalidContent, code: failure.issue.rawValue)
+        }
         if let failure=error as? ArchiveFileTransportError {
             switch failure {
             case .redirect(let status): return ArchiveTransferIssue(phase:phase,reason:.redirect,code:status)
@@ -1005,7 +1040,8 @@ public actor ArchiveOperationService {
     }
 
     private func complete(snapshot:DownloadSnapshot,pages:[DownloadPage],operation:ArchiveOperation,
-                          scope:SessionScope,database:SQLiteDatabase, executionScoped: Bool = false) async throws -> ArchiveOperation {
+                          scope:SessionScope,database:SQLiteDatabase, executionScoped: Bool = false,
+                          recheckedDirectory: DownloadStorageFiles.DirectoryIdentity? = nil) async throws -> ArchiveOperation {
         guard pages.count == snapshot.job.totalPages.value else { throw AppError.unsupportedContent }
         try await checkScope(scope, executionScoped: executionScoped)
         if snapshot.job.state != .completed {
@@ -1013,6 +1049,9 @@ public actor ArchiveOperationService {
             do {
                 _ = try await database.updateDownload(job: snapshot.job, expectedGeneration: snapshot.job.generation) { [installer] _ in
                     try installer?.checkPublishedRoot()
+                    if let recheckedDirectory {
+                        try installer?.checkPublication(jobID: snapshot.job.id, directory: recheckedDirectory)
+                    }
                     return complete
                 }
             } catch {

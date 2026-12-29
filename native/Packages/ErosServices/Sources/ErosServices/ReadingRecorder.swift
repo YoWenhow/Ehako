@@ -5,6 +5,11 @@ import ErosPersistence
 /// Enqueue on the main actor before dismissing. A query waits for the same owner's submitted writes.
 @MainActor public final class ReadingRecorder {
     private static var pending: [AccountID: (UUID, Task<Void, Never>)] = [:]
+    // A later successful write cannot confirm an earlier interval. Keep only the affected
+    // owners for this run, never the reading content or a queue of writes to replay.
+    private static var unconfirmed: Set<AccountID> = []
+    public static func hasUnconfirmedWrites(for owner: AccountID) -> Bool { unconfirmed.contains(owner) }
+
     private let owner: AccountID
     private let gallery: GalleryID
     private let uptime: () -> TimeInterval
@@ -57,9 +62,21 @@ import ErosPersistence
         let task = Task { [authors, save, owner, gallery] in
             await previous?.value
             defer { if Self.pending[owner]?.0 == id { Self.pending[owner] = nil } }
-            guard let interval = try? await ReadingInterval(owner: owner, id: id, gallery: gallery,
-                end: end, seconds: seconds, pages: read, total: total, artists: authors()) else { return }
-            try? await save(interval)
+            let interval: ReadingInterval
+            do {
+                interval = try await ReadingInterval(owner: owner, id: id, gallery: gallery,
+                    end: end, seconds: seconds, pages: read, total: total, artists: authors())
+            } catch {
+                Self.unconfirmed.insert(owner)
+                AppLog.shared.scheduleOperation(area: "reader", phase: "makeInterval", outcome: .failed(.from(error)))
+                return
+            }
+            do {
+                try await save(interval)
+            } catch {
+                Self.unconfirmed.insert(owner)
+                AppLog.shared.scheduleOperation(area: "reader", phase: "saveInterval", outcome: .unknown(.from(error)))
+            }
         }
         Self.pending[owner] = (id, task)
     }

@@ -530,10 +530,18 @@ public actor LiveImagePageResolver: ImagePageResolver {
     }
 
     public func resolveBackgroundImage(request: ImageResolutionRequest) async throws -> BackgroundImageResolution {
-        try await resolvePage(request, usePageCache: true)
+        let result = try await resolvePage(request, usePageCache: true)
+        return BackgroundImageResolution(image: result.image)
     }
 
-    private func resolvePage(_ request: ImageResolutionRequest, usePageCache: Bool) async throws -> BackgroundImageResolution {
+    /// Only a validated response to this page's current HTML or showpage request
+    /// can authorize an origin address. A stored URL carries no such proof.
+    func resolveForReader(_ request: ImageResolutionRequest) async throws -> (image: ResolvedImage, origin: ParsedImagePage?) {
+        try await resolvePage(request, usePageCache: true, reader: true)
+    }
+
+    private func resolvePage(_ request: ImageResolutionRequest, usePageCache: Bool, reader: Bool = false) async throws
+        -> (image: ResolvedImage, origin: ParsedImagePage?) {
         let state = try await sessions.checkNetwork(request.scope)
         let pageKey = usePageCache ? PageCache.Key(state: state, reference: request.page.reference,
             kind: "image:\(request.page.index.value)", requestURL: request.page.pageURL) : nil
@@ -542,11 +550,11 @@ public actor LiveImagePageResolver: ImagePageResolver {
             let age = await clock.now().timeIntervalSince(cached.resolvedAt)
             let current = try await sessions.checkNetwork(request.scope)
             if current.hasSamePageCacheAccess(as: state) {
-                if (0..<3600).contains(age) {
+                if (0..<3600).contains(age), !reader || !HathReaderURL.allowsOriginImage(cached.url) {
                     if coldCachedPages.count >= 256 { coldCachedPages.removeAll(keepingCapacity: true) }
                     coldCachedPages[pageKey] = request.scope
                     let value = try ResolvedImage(page: request.page, scope: request.scope, url: cached.url, resolvedAt: cached.resolvedAt)
-                    return BackgroundImageResolution(image: value)
+                    return (value, nil)
                 }
                 await pageCache?.discard(pageKey)
             }
@@ -573,7 +581,7 @@ public actor LiveImagePageResolver: ImagePageResolver {
         var flow = try ImageResolutionPolicy(request: request, context: context, parsing: policy.parsing)
         if request.reason == .retryDownloadAddress, let image = previous?.resolvedImage(for: request) {
             try Task.checkCancellation()
-            return BackgroundImageResolution(image: image)
+            return (image, nil)
         }
         let ticket = UUID()
         latest[key] = ticket
@@ -610,6 +618,8 @@ public actor LiveImagePageResolver: ImagePageResolver {
                     let result = try flow.accept(response,resolvedAt: await clock.now(), diagnostics: true)
                     let current = try await sessions.checkNetwork(request.scope)
                     try Task.checkCancellation()
+                    let origin = reader && HathReaderURL.allowsOriginImage(result.image.url)
+                    if origin, pendingSources[source] != ticket { throw CancellationError() }
                     if pendingSources[source] == ticket {
                         pendingSources.removeValue(forKey: source)
                         if pageSources.count >= 128, pageSources[source] == nil, let oldest = sourceOrder.first {
@@ -628,7 +638,7 @@ public actor LiveImagePageResolver: ImagePageResolver {
                     if let pageTicket {
                         if !current.hasSamePageCacheAccess(as: state) {
                             _ = await pageCache?.finish(pageTicket)
-                        } else if http.method == .get, response.finalURL == http.url, PageCache.permits(response),
+                        } else if !origin, http.method == .get, response.finalURL == http.url, PageCache.permits(response),
                            result.image.headers.isEmpty, result.image.url.scheme == "https",
                            result.image.url.query == nil, result.image.url.fragment == nil,
                            result.image.url.user == nil, result.image.url.password == nil {
@@ -638,7 +648,8 @@ public actor LiveImagePageResolver: ImagePageResolver {
                         }
                     }
                     try await sessions.checkNetwork(request.scope)
-                    return BackgroundImageResolution(image: result.image)
+                    let trusted = origin && response.finalURL.absoluteString == http.url.absoluteString
+                    return (result.image, trusted ? result : nil)
                 } catch let error as AppError {
                     if error == .unsupportedContent, kind == .json {
                         if htmlOnly.count >= 16 { htmlOnly.removeAll() }

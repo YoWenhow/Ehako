@@ -64,9 +64,7 @@ public actor DownloadMetadataRefreshService {
         galleryInfo = downloadsRoot.map { DownloadGalleryInfoStore(database: database, root: $0, publicRoot: publicRoot) }
     }
     private func check(_ scope: SessionScope) async throws {
-        try Task.checkCancellation()
-        guard try await sessions.current().scope == scope else { throw AppError.staleSession }
-        try Task.checkCancellation()
+        try await SessionGuard(provider: sessions).check(scope)
         try storageLease?.check()
     }
     /// Every requested ID must exist in this account, including IDs filtered as known or deferred.

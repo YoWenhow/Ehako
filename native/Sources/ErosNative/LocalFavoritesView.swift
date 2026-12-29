@@ -19,9 +19,17 @@ struct LocalFavoritesView: View {
         _model = State(initialValue: LocalFavoritesViewModel(database: services.database, sessions: services.sessions, scope: scope))
     }
     @ObservedObject private var rules = LocalRulesCatalog.shared
+    @State private var ruleFilter = GalleryRuleFilter<LocalFavorite> { $0.summary }
+    private struct Search: Equatable { let text: String; let revision: UUID }
     var body: some View {
-        let results = model.items.filter { $0.summary.titleContains(titleQuery) }
-        let visibleItems = results.filter { !rules.decision($0.summary, account: model.scope.storage.accountID).hidden }
+        let account = model.scope.storage.accountID
+        let results = model.results(for: titleQuery)
+        let activeRules = rules.snapshots[account]
+        let projection = ruleFilter.apply(activeRules == nil ? [] : results, rules: activeRules ?? [], account: account)
+        let visibleItems = projection.visible
+        let waiting = !model.hasLoaded || !model.searchComplete(titleQuery) || activeRules == nil
+        let failed = model.error != nil || model.searchFailure != nil || rules.errors[account] != nil
+        let empty = visibleItems.isEmpty && !model.loading && !failed && !waiting
         let rowStatuses = galleryDownloads.rowStatuses(scope: model.scope)
         GalleryCollectionList(source: titleQuery) { presentation, viewport in
             LocalRuleListHeader(account: model.scope.storage.accountID)
@@ -31,6 +39,10 @@ struct LocalFavoritesView: View {
             if model.error != nil {
                 Text("本地收藏读取或保存失败，请重试。").foregroundStyle(.secondary).background(NativeMainScrollAnchor())
                 Button("重试") { Task { await model.load() } }
+            }
+            if model.searchFailure != nil, model.error == nil {
+                Text("本地收藏搜索失败，请重试。").foregroundStyle(.secondary).background(NativeMainScrollAnchor())
+                Button("重试搜索") { Task { await model.search(titleQuery) } }
             }
             if case let .mosaic(style, columns) = presentation, !visibleItems.isEmpty {
                 GalleryMosaicLayout(style: style, columns: columns) {
@@ -72,10 +84,11 @@ struct LocalFavoritesView: View {
         }
         .ignoresSafeArea(.keyboard, edges: .bottom)
         .overlay {
-            if model.loading && !pullRefreshing {
+            if (model.loading || waiting) && !failed && !pullRefreshing {
                 ProgressView().allowsHitTesting(false)
-            } else if results.isEmpty && !model.loading && model.error == nil {
-                Text(titleQuery.isEmpty ? "还没有本地收藏" : "没有匹配的画廊标题").foregroundStyle(.secondary)
+            } else if empty {
+                Text(!results.isEmpty ? "收藏已全部被本地规则隐藏" : (model.items.isEmpty ? "还没有本地收藏" : "没有匹配的画廊标题"))
+                    .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .allowsHitTesting(false)
@@ -83,16 +96,17 @@ struct LocalFavoritesView: View {
         }
         .listStyle(.plain).scrollContentBackground(.hidden).background(Color(uiColor:.systemGroupedBackground))
         .observeGalleryDownloads(galleryDownloads, repository: downloadLibrary, scope: model.scope,
-            galleryIDs: Set(visibleItems.map { $0.summary.reference.key.galleryID }))
+            galleryIDs: projection.galleryIDs)
         .task(id: model.scope.storage.accountID) { await rules.load(model.scope.storage.accountID) }
-        .task(id: titleQuery.isEmpty) { await model.load() }
+        .task { await model.load() }
+        .task(id: Search(text: titleQuery, revision: model.searchRevision)) { await model.search(titleQuery) }
         .refreshable {
             pullRefreshing=true
             defer { pullRefreshing=false }
             await model.load()
         }
         .onChange(of: phase) { _, value in if value == .active { Task { await model.load() } } }
-        .nativeTabPage(nonScrolling: !model.loading && results.isEmpty && model.error == nil)
+        .nativeTabPage(nonScrolling: empty)
     }
 
     private func showDetail(_ summary: GallerySummary, source: DetailTransitionSource) {

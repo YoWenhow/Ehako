@@ -74,35 +74,26 @@ struct GalleryStars: View {
 
 struct CompactListTags: View {
     let groups: [TagGroup]
-    @ObservedObject private var preferences = PreferencesStore.shared
-    @ObservedObject private var catalog = TranslationSettingsModel.shared
-    @State private var snapshot: TranslationReadSnapshot?
     @ScaledMetric(relativeTo: .caption2) private var fontSize: CGFloat = 10
     @ScaledMetric(relativeTo: .caption2) private var tagRowHeight: CGFloat = 14
-    private struct LookupID: Hashable { let keys: [TagTranslationKey]; let version: String? }
-    private var keys: [TagTranslationKey] {
-        groups.flatMap { group in group.tags.compactMap { try? TagTranslationKey(namespace: group.namespace ?? "", original: $0) } }
-    }
-    private var lookupID: LookupID { LookupID(keys: Array(keys.prefix(512)), version: catalog.installed?.hash) }
-    private var labels: [String] {
-        groups.flatMap { group in group.tags.map { original in
-            let key = try? TagTranslationKey(namespace: group.namespace ?? "", original: original)
-            return TagTranslationPresentation.text(original: original, translated: key.flatMap { snapshot?.entries[$0]?.localizedText }, mode: preferences.value.tagTranslationDisplay)
-        } }
-    }
+
     var body: some View {
-        ThreeRowTagLayout {
-            ForEach(Array(labels.enumerated()), id: \.offset) { _, label in
-                Text(verbatim: label).font(.system(size: fontSize)).lineLimit(1)
-                    .padding(.horizontal, 4).padding(.vertical, 1)
-                    .background(TagNamespaceColor.tagBackground, in: TagNamespaceColor.tagShape)
+        let tags = groups.flatMap { group in
+            group.tags.map { original in
+                (original, group.namespace.flatMap { try? TagTranslationKey(namespace: $0, original: original) })
             }
-        }.frame(height: tagRowHeight * 3 + 6, alignment: .topLeading)
-            .clipped().frame(maxWidth: .infinity, alignment: .leading)
-            .task(id: lookupID) {
-                let value = await catalog.lookup(lookupID.keys)
-                if !Task.isCancelled { snapshot = value }
-            }
+        }
+        ListTagNames(keys: tags.compactMap { $0.1 }) { names, mode in
+            ThreeRowTagLayout {
+                ForEach(Array(tags.enumerated()), id: \.offset) { _, tag in
+                    let label = TagTranslationPresentation.text(original: tag.0, translated: tag.1.flatMap { names[$0] }, mode: mode)
+                    Text(verbatim: label).font(.system(size: fontSize)).lineLimit(1)
+                        .padding(.horizontal, 4).padding(.vertical, 1)
+                        .background(TagNamespaceColor.tagBackground, in: TagNamespaceColor.tagShape)
+                }
+            }.frame(height: tagRowHeight * 3 + 6, alignment: .topLeading)
+                .clipped().frame(maxWidth: .infinity, alignment: .leading)
+        }
     }
 }
 

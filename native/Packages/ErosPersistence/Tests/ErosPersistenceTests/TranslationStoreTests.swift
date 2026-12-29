@@ -89,6 +89,12 @@ final class TranslationStoreTests:XCTestCase,@unchecked Sendable {
         XCTAssertEqual(before.installation?.version,"old");XCTAssertEqual(before.entries[key]?.localizedText,"old")
         XCTAssertEqual(after.installation?.version,"new");XCTAssertEqual(after.entries[key]?.localizedText,"new")
         XCTAssertEqual(before.entries.count,1)
+        do {
+            _ = try await store.searchNames(for: [key], matching: before.installation)
+            XCTFail("must not label results with an obsolete installation")
+        } catch is CancellationError {}
+        let names = try await store.searchNames(for: [key], matching: after.installation)
+        XCTAssertEqual(names, [key: "new"])
     }
     func testEmptyAndMissingSnapshotAndBoundedBatch() async throws {
         let root=try directory();defer{try? FileManager.default.removeItem(at:root)}

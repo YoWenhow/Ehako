@@ -8,6 +8,26 @@ public final class SearchViewModel {
     public var draft = "" {
         didSet { validationMessage = nil; if oldValue != draft { restoring = nil } }
     }
+    // A profile switch may be suspended twice before the final account is known.
+    @ObservationIgnored private var suspendedDraft: (owner: AccountID, text: String)?
+
+    public struct Departure: Equatable {
+        fileprivate let scope: SessionScope
+        fileprivate let submission: UUID
+        public let text: String
+    }
+
+    public func departure(scope: SessionScope) -> Departure? {
+        guard activeScope == scope else { return nil }
+        return Departure(scope: scope, submission: submissionID, text: draft)
+    }
+
+    public func restore(_ departure: Departure) {
+        guard activeScope == departure.scope, submissionID == departure.submission,
+              draft.isEmpty else { return }
+        draft = departure.text
+    }
+
     public private(set) var submittedQuery: GalleryQuery?
     public var submittedTerms: String? { submittedQuery?.terms }
     public private(set) var imageSearch: GalleryImageSearch?
@@ -45,8 +65,10 @@ public final class SearchViewModel {
     }
     public func activate(scope: SessionScope) {
         guard activeScope != scope else { return }
-        resetForScopeChange()
+        resetForScopeChange(nextOwner: scope.storage.accountID)
         activeScope = scope
+        draft = suspendedDraft?.text ?? ""
+        suspendedDraft = nil
         reloadSavedFilters(scope: scope)
     }
 
@@ -209,12 +231,18 @@ public final class SearchViewModel {
               results.initialError == nil else { return }
         await results.loadIfNeeded(scope: scope, query: query, position: position, imageSearch: imageSearch)
     }
-    public func resetForScopeChange() {
+    public func resetForScopeChange(nextOwner: AccountID? = nil) {
+        if let activeScope {
+            suspendedDraft = (activeScope.storage.accountID, draft)
+        }
+        if let nextOwner, suspendedDraft?.owner != nextOwner { suspendedDraft = nil }
+        draft = ""
         restoring = nil
         submissionID = UUID(); results.reset(); submittedQuery = nil; validationMessage = nil; preferencesMessage = nil
         activeScope = nil; appliedFilters = SearchFilterSelection(); position = nil; imageSearch = nil
     }
     public func clear() {
+        suspendedDraft = nil
         restoring = nil
         submissionID = UUID(); draft = ""; results.reset(); submittedQuery = nil
         validationMessage = nil; position = nil; imageSearch = nil

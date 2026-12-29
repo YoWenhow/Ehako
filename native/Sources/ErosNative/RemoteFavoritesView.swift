@@ -18,6 +18,7 @@ struct RemoteFavoritesView: View {
     @State private var refreshAfterChild = false
     @State private var returnRefresh: ReturnRefresh?
     @ObservedObject private var rules = LocalRulesCatalog.shared
+    @State private var ruleFilter = GalleryRuleFilter<GallerySummary> { $0 }
     @State private var hiddenBudget = HiddenPageBudget()
     @State private var nearEnd = false
     @State private var scrolledQuery: UUID?
@@ -62,10 +63,15 @@ struct RemoteFavoritesView: View {
         let error = isCurrent ? model.error : nil
         let initialLoading = !isCurrent || (model.pagesLoaded == 0 && error == nil)
         let page = PageLoadID(query: model.queryID, pages: model.pagesLoaded, cursor: model.next)
-        let accountRules = rules.rules(model.scope.storage.accountID)
-        let hidden = Set(items.filter { rules.decision($0, account: model.scope.storage.accountID).hidden }.map(\.reference.key))
+        let account = model.scope.storage.accountID
+        let accountRules = rules.rules(account)
+        let waiting = rules.snapshots[account] == nil
+        let projection = ruleFilter.apply(waiting ? [] : items, rules: accountRules, account: account)
+        let hidden = projection.hidden
         let lastPageHidden = isCurrent && !model.lastPageKeys.isEmpty && model.lastPageKeys.isSubset(of: hidden)
-        let visibleItems = items.filter { !hidden.contains($0.reference.key) }
+        let visibleItems = projection.visible
+        let empty = visibleItems.isEmpty && !initialLoading && !model.loading && error == nil &&
+            model.next == nil && !waiting && rules.errors[account] == nil
         let batch = isCurrent ? model.pageEntrance : nil
         let entranceKeys = Set(batch?.items ?? []).subtracting(hidden)
         let rowStatuses = galleryDownloads.rowStatuses(scope: model.scope)
@@ -119,10 +125,10 @@ struct RemoteFavoritesView: View {
         }
         .ignoresSafeArea(.keyboard, edges: .bottom)
         .overlay {
-            if initialLoading && !pullRefreshing {
+            if (initialLoading || waiting) && rules.errors[account] == nil && !pullRefreshing {
                 ProgressView().allowsHitTesting(false)
-            } else if items.isEmpty && !initialLoading && error == nil && model.next == nil {
-                Text(titleQuery == nil ? "此分类暂无收藏" : "没有匹配的画廊标题")
+            } else if empty {
+                Text(!items.isEmpty ? "收藏已全部被本地规则隐藏" : (titleQuery == nil ? "此分类暂无收藏" : "没有匹配的画廊标题"))
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -147,7 +153,7 @@ struct RemoteFavoritesView: View {
         }
         .onChange(of: loadSelection) { automaticPagination.cancelPending() }
         .observeGalleryDownloads(galleryDownloads, repository: downloadLibrary, scope: model.scope,
-            galleryIDs: Set(visibleItems.map { $0.reference.key.galleryID }))
+            galleryIDs: projection.galleryIDs)
         .task(id: model.scope.storage.accountID) { await rules.load(model.scope.storage.accountID) }
         .task(id: loadSelection) {
             // A returning cover must remain in the list until native zoom has
@@ -191,7 +197,7 @@ struct RemoteFavoritesView: View {
             if !lastPageHidden { hiddenBudget.reset() }
             if lastPageHidden { scheduleNextPage(page, selection: selection, allHidden: true) }
         }
-        .nativeTabPage(nonScrolling: !initialLoading && items.isEmpty && error == nil && model.next == nil)
+        .nativeTabPage(nonScrolling: empty)
     }
 
     private func showDetail(_ summary: GallerySummary, source: DetailTransitionSource,
@@ -212,10 +218,10 @@ struct RemoteFavoritesView: View {
                   model.groupID == selection.group, model.titleQuery == selection.titleQuery,
                   model.prefersJapaneseTitles == (preferences.value.galleryTitleStyle == .japanese),
                   model.queryID == page.query, model.pagesLoaded == page.pages, model.next == page.cursor else { return false }
-            let hidden = !model.lastPageKeys.isEmpty && model.items
-                .filter { model.lastPageKeys.contains($0.reference.key) }
-                .allSatisfy { rules.decision($0, account: account).hidden }
-            if allHidden { return hidden && rules.snapshots[account] != nil }
+            guard let snapshot = rules.snapshots[account] else { return false }
+            let keys = ruleFilter.apply(model.items, rules: snapshot, account: account).hidden
+            let hidden = !model.lastPageKeys.isEmpty && model.lastPageKeys.isSubset(of: keys)
+            if allHidden { return hidden }
             return nearEnd && scrolledQuery == page.query && !hidden
         }, consumeBudget: chargeBudget)
         automaticPagination.schedule(trigger) {

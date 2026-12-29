@@ -28,6 +28,7 @@ struct DownloadDetailView: View {
     @State private var summary: GallerySummary?
     @State private var bytes: Int64 = 0
     @State private var progress: ReadingProgress?
+    @State private var refreshID = UUID()
     @State private var archiveIssue: ArchiveTransferIssue?
     @State private var error: String?
     @State private var versions: [DownloadLibraryVersion] = []
@@ -81,7 +82,7 @@ struct DownloadDetailView: View {
                         Button {
                             openReader(.download(id, nil, scope))
                         } label: {
-                            Text(progress == nil ? "开始离线阅读" : "继续离线阅读 · 第 \(progress?.index.displayNumber ?? 1) 页")
+                            Text(resumeTitle(total: snapshot.job.totalPages.value))
                                 .appAccentForeground()
                         }
                     }
@@ -113,6 +114,7 @@ struct DownloadDetailView: View {
             if let error { Text(error).foregroundStyle(.red) }
         }.navigationTitle("下载详情").navigationBarTitleDisplayMode(.inline)
         .task { await refresh() }.refreshable { await refresh() }
+        .onDisappear { refreshID = UUID() }
         .alert(slotAction?.isDeletion == true ? "删除这个历史副本？" : "切换逐页主任务？", item: $slotAction) { action in
             Button(action.isDeletion ? "删除副本及图片" : "设为主任务", role: action.isDeletion ? .destructive : nil) {
                 Task { await applySlotAction(action) }
@@ -192,30 +194,52 @@ struct DownloadDetailView: View {
         }
     }
 
+    private func resumeTitle(total: Int) -> String {
+        guard let progress else { return "开始离线阅读" }
+        guard progress.index.value < total else { return "继续离线阅读" }
+        return "继续离线阅读 · 第 \(progress.index.displayNumber) 页"
+    }
+
     private func refresh() async {
+        let ticket = UUID()
+        refreshID = ticket
         do {
             let value = try await coordinator.localSnapshot(id: id, scope: scope)
             let issue = value.job.sourceKind == .archive
                 ? (try? await coordinator.archiveTransferIssue(id:id,scope:scope)) : nil
             let count = try await coordinator.localBytes(scope: scope, id: id)
-            let eh = try await database.progress(galleryID: value.job.reference.key.galleryID, scope: StorageScope(accountID: scope.storage.accountID, site: .eh))
-            let ex = try await database.progress(galleryID: value.job.reference.key.galleryID, scope: StorageScope(accountID: scope.storage.accountID, site: .ex))
             let gallery = value.job.reference.key.galleryID
+            let saved = try await database.accountProgress(galleryID: gallery, account: scope.storage.accountID)
             let localVersions = try await database.downloadLibraryVersions(galleryID: gallery, account: scope.storage.accountID)
             let folders = try await database.listFolders(account: scope.storage.accountID)
             let item = localVersions.first { $0.item.jobID == id }?.item
             let savedSummary = item == nil ? try await database.gallery(galleryID: gallery, scope: value.job.scope) : nil
             guard try await sessions.current().scope == scope else { throw AppError.staleSession }
-            try Task.checkCancellation()
+            guard !Task.isCancelled, ticket == refreshID else { return }
             libraryItem = item
             versions = localVersions
             folderNames = Dictionary(uniqueKeysWithValues: folders.map { ($0.id, $0.displayName.value) })
             snapshot = value; summary = savedSummary; bytes = count; archiveIssue = issue
-            progress = [eh, ex].compactMap { $0 }.max { $0.updatedAt < $1.updatedAt }; error = nil
-        } catch is CancellationError {} catch { self.error = "无法读取下载任务；若已删除或切换账号，请返回下载列表。" }
+            progress = saved; error = nil
+        } catch is CancellationError {} catch {
+            guard !Task.isCancelled, ticket == refreshID else { return }
+            if error as? AppError == .staleSession { snapshot = nil; versions = []; libraryItem = nil }
+            self.error = "无法读取下载任务，若已删除或切换账号，请返回下载列表。"
+        }
     }
 
     private func archiveIssueMessage(_ issue:ArchiveTransferIssue, expectedPages:Int)->String {
+        if let failure = issue.publicationIssue {
+            let reason = switch failure {
+            case .directory: "目录缺失或已被替换"
+            case .receipt: "收据无法读取或与登记不符"
+            case .read: "图片文件缺失或读取失败"
+            case .changed: "图片文件在复核时仍有变化"
+            case .digest: "图片大小或内容与收据不符"
+            case .image: "图片无法解码"
+            }
+            return "归档下载后校验失败，\(reason)。请检查本机文件后继续原任务。继续时会先核验已有目录，不会再次创建网站档案。"
+        }
         let stage:String
         switch issue.phase {
         case .preparation: stage="核对归档准备页"

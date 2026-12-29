@@ -44,9 +44,7 @@ extension DownloadCoordinator: VariantDownloadEnqueuing {}
         return folders.first { $0.id == id }?.displayName.value ?? "文件夹已删除，请重新选择"
     }
     private func check() async throws {
-        try Task.checkCancellation()
-        guard try await sessions.current().scope == scope else { throw AppError.staleSession }
-        try Task.checkCancellation()
+        try await SessionGuard(provider: sessions).check(scope)
     }
     private func perform(_ operation: () async throws -> Void) async -> Bool {
         guard !busy else { return false }

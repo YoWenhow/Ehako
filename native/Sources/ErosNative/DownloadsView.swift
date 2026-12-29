@@ -23,8 +23,9 @@ private struct MoveDownloadRequest: Identifiable {
 }
 
 private struct DeleteDownloadsRequest: Identifiable {
-    let id = UUID()
-    let jobIDs: Set<UUID>
+    let confirmation: DownloadDeleteConfirmation
+    let context: UUID
+    var id: UUID { confirmation.id }
 }
 
 private struct MetadataRefreshRequest: Identifiable {
@@ -60,6 +61,7 @@ struct DownloadsView: View {
     @State private var deleteRequest: DeleteDownloadsRequest?
     @State private var deletingSelection = false
     @State private var selectionDeleteFailures = 0
+    @State private var deletionChanged = false
     @State private var editMode: EditMode = .inactive
     private var selecting: Bool { editMode == .active }
     @State private var moveRequest: MoveDownloadRequest?
@@ -101,40 +103,36 @@ struct DownloadsView: View {
     @State private var reading = ReadingListState()
     @State private var filters = DownloadFilters()
     @ObservedObject private var translations = TranslationSettingsModel.shared
-    @State private var names: [TagTranslationKey: String] = [:]
-    @State private var namesRevision: String?
-    private struct Catalog: Equatable {
-        let scope: SessionScope
-        let version: String?
-        let revision: UUID?
-    }
+    @State private var readRetry = UUID()
     private struct ReadingRequest: Equatable {
         let scope: SessionScope
         let ids: Set<GalleryID>
         let active: Bool
+        let retry: UUID
     }
     @State private var titleQuery = ""
     @State private var filterDownloads = false
     @State private var batchContext = UUID()
     private var normalizedTitleQuery: String { titleQuery.trimmingCharacters(in: .whitespacesAndNewlines) }
-    private var queriedItems: [DownloadLibraryItem] {
-        let term = normalizedTitleQuery
-        guard filters != DownloadFilters() || !term.isEmpty else { return model.items }
-        let labels = namesRevision == translations.lookupRevision ? names : [:]
-        return model.items.filter { item in
-            let read = filters.hasRecord == nil ? nil : reading.hasRecord(item.summary.reference.key.galleryID, scope: scope)
-            return filters.includes(item, read: read, query: term, names: labels)
-        }
+    private var currentQuery: DownloadListQuery {
+        let account = scope.storage.accountID
+        let ruleInput: DownloadFilterInput<[LocalDisplayRule]>
+        if !filterDownloads { ruleInput = .ready([]) }
+        else if rules.errors[account] != nil { ruleInput = .failed }
+        else if let values = rules.snapshots[account] { ruleInput = .ready(values) }
+        else { ruleInput = .loading }
+        return model.query(normalizedTitleQuery, filters: filters, translations: translations.downloadCatalog,
+            reading: filters.hasRecord == nil ? .loading : reading.filterInput(model.galleryIDs, scope: scope),
+            rules: ruleInput)
     }
-    private var presentedItems: [DownloadLibraryItem] {
-        queriedItems.filter { !filterDownloads || !rules.decision($0.summary, account: scope.storage.accountID).hidden }
-    }
+    private var results: DownloadListResults { model.results(for: currentQuery) }
+    private var presentedItems: [DownloadLibraryItem] { results.items }
     private var selectedItems: [DownloadLibraryItem] {
         presentedItems.filter { model.selection.contains($0.jobID) }
     }
 
     private var selectionActionsDisabled: Bool {
-        deletingSelection || !model.busyIDs.isEmpty || model.selection.isEmpty
+        !results.ready || deletingSelection || !model.busyIDs.isEmpty || model.selection.isEmpty
     }
 
     private var initialLoading: Bool {
@@ -144,7 +142,9 @@ struct DownloadsView: View {
     private var downloadList: some View {
         let items = presentedItems
         return List(selection: Binding(get: { model.selection }, set: { ids in
-            if selecting, !deletingSelection, !model.batching { model.setSelection(ids) }
+            if selecting, !deletingSelection, !model.batching, results.ready {
+                model.setSelection(ids.intersection(results.ids))
+            }
         })) {
             if blockRefreshFailed {
                 Text("屏蔽页进度刷新失败，请重试。").foregroundStyle(.red).background(NativeMainScrollAnchor())
@@ -157,6 +157,10 @@ struct DownloadsView: View {
             }
             if filterDownloads {
                 LocalRuleListHeader(account: scope.storage.accountID)
+            }
+            if let issue = searchIssue {
+                Text(issue).foregroundStyle(.secondary).selectionDisabled()
+                Button("重试筛选") { retrySearch() }.selectionDisabled()
             }
             if let error = model.error {
                 let message = error == .primaryHasRetainedCopies
@@ -225,9 +229,11 @@ struct DownloadsView: View {
                     .accessibilityLabel("正在读取下载")
                     .allowsHitTesting(false)
             } else if model.hasLoaded, model.error == nil {
-                if filters.hasRecord != nil && reading.failed {
-                    Text("暂时无法读取阅读记录").foregroundStyle(.secondary).allowsHitTesting(false)
-                } else if (!normalizedTitleQuery.isEmpty || (filters != DownloadFilters() && !model.items.isEmpty)), presentedItems.isEmpty {
+                if results.status == .loading {
+                    ProgressView().accessibilityLabel("正在筛选下载").allowsHitTesting(false)
+                } else if results.ready, results.allHidden {
+                    Text("匹配的下载已全部被本地规则隐藏").foregroundStyle(.secondary).allowsHitTesting(false)
+                } else if results.ready, (!normalizedTitleQuery.isEmpty || (filters != DownloadFilters() && !model.items.isEmpty)), presentedItems.isEmpty {
                     Text("没有匹配的下载").foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, maxHeight: .infinity).allowsHitTesting(false)
                 } else if model.target == .unfinished, model.items.isEmpty {
@@ -244,6 +250,7 @@ struct DownloadsView: View {
         .navigationTitle(title).navigationBarTitleDisplayMode(.inline)
         .navigationBarBackButtonHidden(selecting)
         .searchable(text: $titleQuery, placement: .navigationBarDrawer(displayMode: .always), prompt: "按标题或标签查询")
+        .searchPresentationToolbarBehavior(.avoidHidingContent)
         .scrollDismissesKeyboard(.immediately)
         .toolbar {
             if selecting {
@@ -270,8 +277,9 @@ struct DownloadsView: View {
                     selectionControl(.pause, title: "暂停任务", icon: "pause")
                     selectionControl(.cancel, title: "取消任务", icon: "xmark.circle")
                     Button("删除", systemImage: "trash") {
-                        let ids = Set(selectedItems.map(\.jobID))
-                        if !ids.isEmpty { deleteRequest = DeleteDownloadsRequest(jobIDs: ids) }
+                        if let confirmation = model.confirmDeletion(in: currentQuery) {
+                            deleteRequest = DeleteDownloadsRequest(confirmation: confirmation, context: batchContext)
+                        }
                     }
                     .labelStyle(.iconOnly)
                     .disabled(selectionActionsDisabled)
@@ -320,12 +328,15 @@ struct DownloadsView: View {
             Text("阅读历史、收藏和文件夹会保留。若有历史副本，请先在下载详情确认新的主任务。")
         }
         .alert("删除所选下载及其文件？", item: $deleteRequest) { request in
-            Button("删除 \(request.jobIDs.count) 项", role: .destructive) {
+            Button("删除 \(request.confirmation.jobIDs.count) 项", role: .destructive) {
                 deleteSelection(request)
             }
             Button("取消", role: .cancel) {}
         } message: { _ in
             Text("阅读历史、收藏和文件夹会保留。若有历史副本，请先在下载详情确认新的主任务。")
+        }
+        .alert("下载范围已变化，请重新选择", isPresented: $deletionChanged) {
+            Button("好", role: .cancel) {}
         }
         .alert("有 \(selectionDeleteFailures) 项未能删除", isPresented: Binding(
             get: { selectionDeleteFailures > 0 },
@@ -336,39 +347,44 @@ struct DownloadsView: View {
             Text("请检查仍在列表中的任务。若有历史副本，请先在下载详情确认新的主任务。")
         }
     }
-    @concurrent private static func translationKeys(_ items: [DownloadLibraryItem]) async -> Set<TagTranslationKey> {
-        var keys: Set<TagTranslationKey> = []
-        for item in items {
-            if Task.isCancelled { return [] }
-            keys.formUnion(item.searchKeys)
+    private var searchIssue: String? {
+        switch results.status {
+        case .readingFailed: "暂时无法读取阅读记录。"
+        case .rulesFailed: "暂时无法读取本地屏蔽规则。"
+        case .translationFailed: "译名读取失败，仅显示原文匹配的下载。"
+        case .searchFailed: "暂时无法核对搜索结果。"
+        case .loading, .ready: nil
         }
-        return keys
+    }
+
+    private func retrySearch() {
+        switch results.status {
+        case .readingFailed: readRetry = UUID()
+        case .rulesFailed: Task { await rules.load(scope.storage.accountID, force: true) }
+        case .translationFailed, .searchFailed:
+            Task {
+                if translations.downloadCatalog == .failed { await translations.prepare() }
+                guard visible, tabActive, scenePhase == .active else { return }
+                await model.search(currentQuery, retry: true, lookup: translations.downloadNames)
+            }
+        default: break
+        }
     }
 
     private var filteredDialogs: some View {
-        let catalog = Catalog(scope: scope, version: translations.lookupRevision,
-            revision: translations.lookupRevision == nil || normalizedTitleQuery.isEmpty ? nil : model.itemsRevision)
-        let request = ReadingRequest(scope: scope, ids: Set(model.items.map { $0.summary.reference.key.galleryID }),
-                                     active: visible && tabActive && scenePhase == .active)
+        let active = visible && tabActive && scenePhase == .active
+        let request = ReadingRequest(scope: scope, ids: model.galleryIDs, active: active, retry: readRetry)
+        let query = active ? currentQuery : nil
         return downloadDialogs
         .environment(\.readingList, reading)
         .task(id: request) {
             if request.active { await reading.observe(request.ids, scope: scope, database: database, sessions: sessions) }
         }
-        .task(id: catalog) {
-            guard catalog.revision != nil else { return }
-            let keys = await Self.translationKeys(model.items)
-            guard !Task.isCancelled else { return }
-            let values = await translations.downloadNames(keys)
-            guard !Task.isCancelled, translations.lookupRevision == catalog.version else { return }
-            namesRevision = catalog.version
-            names = values
+        .task(id: query) {
+            if let query { await model.search(query, lookup: translations.downloadNames) }
         }
         .onChange(of: filters) { batchContext = UUID(); setSelecting(false) }
-        .onChange(of: Set(presentedItems.map(\.jobID))) { _, ids in
-            batchContext = UUID()
-            if selecting { model.setSelection(model.selection.intersection(ids)) }
-        }
+        .onChange(of: results.ids) { batchContext = UUID() }
     }
 
     var body: some View {
@@ -396,7 +412,9 @@ struct DownloadsView: View {
                 Text("成功 \(result.succeeded) 项，跳过 \(result.skipped) 项，失败 \(result.failed) 项。请在下载详情逐项核对。")
             }
         }
-        .onChange(of: rules.rules(scope.storage.accountID)) { batchContext = UUID(); setSelecting(false) }
+        .onChange(of: rules.rules(scope.storage.accountID)) {
+            if filterDownloads { batchContext = UUID(); setSelecting(false) }
+        }
         .background(DownloadPageActivity { active in
             if !active { batchContext = UUID() }
             visible = active
@@ -407,7 +425,10 @@ struct DownloadsView: View {
             if !tabActive { setSelecting(false, animated: false) }
             updateActivity()
         }
-        .onChange(of:scenePhase) { updateActivity() }
+        .onChange(of:scenePhase) {
+            if scenePhase != .active { batchContext = UUID() }
+            updateActivity()
+        }
         .nativeTabPage(nonScrolling: model.hasLoaded && presentedItems.isEmpty && model.error == nil && !blockRefreshFailed)
     }
     private func refreshBlockedProgress() async {
@@ -419,12 +440,12 @@ struct DownloadsView: View {
         }
     }
     private var selectAllButton: some View {
-        let items = presentedItems
-        let allSelected = !items.isEmpty && items.allSatisfy { model.selection.contains($0.jobID) }
+        let allSelected = !results.ids.isEmpty && model.selection == results.ids
         return Button(allSelected ? "取消全选" : "全选") {
-            model.setSelection(allSelected ? [] : Set(items.map(\.jobID)))
+            guard results.ready else { return }
+            model.setSelection(allSelected ? [] : results.ids)
         }
-        .disabled(items.isEmpty || deletingSelection || model.batching)
+        .disabled(!results.ready || results.ids.isEmpty || deletingSelection || model.batching)
     }
     @ViewBuilder private func rowActions(_ item: DownloadLibraryItem) -> some View {
         Button("移动到…", systemImage: "folder") { beginMove([item]) }.disabled(!model.busyIDs.isEmpty)
@@ -468,17 +489,11 @@ struct DownloadsView: View {
     }
 
     private func batch(_ action: DownloadBatchAction, selected: Bool, context: UUID) {
-        let expected = scope, target = model.target
-        let expectedFilters = filters
-        let members = Set(presentedItems.map(\.jobID))
-        let query = normalizedTitleQuery, filtering = filterDownloads
-        let snapshot = rules.rules(expected.storage.accountID)
+        let query = currentQuery
         func valid() -> Bool {
             visible && tabActive && scenePhase == .active && context == batchContext &&
-                selecting == selected && model.scope == expected && model.target == target &&
-                filters == expectedFilters && members == Set(presentedItems.map(\.jobID)) &&
-                query == normalizedTitleQuery && filtering == filterDownloads &&
-                (!filtering || rules.rules(expected.storage.accountID) == snapshot) &&
+                selecting == selected && model.scope == scope && query == currentQuery &&
+                model.results(for: query).ready &&
                 !deletingSelection && moveRequest == nil && metadataRequest == nil &&
                 deleting == nil && deleteRequest == nil && epubJob == nil
         }
@@ -492,19 +507,19 @@ struct DownloadsView: View {
         let context = batchContext
         return DownloadActionsMenu(
             context: context,
-            canPause: model.count(.pause, in: items, selected: false) > 0,
-            canResume: model.count(.resume, in: items, selected: false) > 0,
+            canPause: results.ready && model.count(.pause, in: items, selected: false) > 0,
+            canResume: results.ready && model.count(.resume, in: items, selected: false) > 0,
             perform: { batch($0, selected: false, context: context) },
             sort: model.sort,
-            hasItems: !items.isEmpty,
+            hasItems: results.ready && !items.isEmpty,
             isEnabled: model.hasLoaded && !model.sortSaving && model.busyIDs.isEmpty && !deletingSelection,
             isFiltering: filterDownloads,
-            select: beginSelectingFromMenu,
+            select: { if context == batchContext { beginSelectingFromMenu() } },
             setSort: { sort in
                 guard sort != model.sort else { return }
                 Task { await model.setSort(sort) }
             },
-            refreshInfo: beginMetadata,
+            refreshInfo: { if context == batchContext { beginMetadata() } },
             folders: model.folders, convert: { conversion = $0 },
             filters: filters, setFilters: { filters = $0 },
             resetFilters: { filters = DownloadFilters(); titleQuery = "" },
@@ -580,14 +595,15 @@ struct DownloadsView: View {
         Task { await model.operate(DownloadStateMachine.restartable(item.state) ? .pause : .resume, id: item.jobID) }
     }
     private func beginMetadata() {
-        guard metadataRequest == nil, moveRequest == nil, !selecting, model.busyIDs.isEmpty else { return }
-        metadataRequest = MetadataRefreshRequest(jobIDs: Set(presentedItems.map(\.jobID)))
+        guard metadataRequest == nil, moveRequest == nil, !selecting, model.busyIDs.isEmpty,
+              visible, tabActive, scenePhase == .active, results.ready, !results.ids.isEmpty else { return }
+        metadataRequest = MetadataRefreshRequest(jobIDs: results.ids)
     }
     private func beginSelectingFromMenu() {
         // Start native editing in a separate transaction from the menu action.
         Task { @MainActor in
             guard visible, tabActive, model.hasLoaded, !model.sortSaving,
-                  model.busyIDs.isEmpty, !deletingSelection, !presentedItems.isEmpty else { return }
+                  model.busyIDs.isEmpty, !deletingSelection, results.ready, !results.ids.isEmpty else { return }
             setSelecting(true)
         }
     }
@@ -608,9 +624,19 @@ struct DownloadsView: View {
         guard !deletingSelection else { return }
         deletingSelection = true
         Task {
-            let failures = await model.deleteSelected(request.jobIDs)
+            let failures = await model.deleteSelected(request.confirmation) {
+                guard visible, tabActive, scenePhase == .active, selecting, scope == model.scope,
+                      request.context == batchContext else { return nil }
+                return currentQuery
+            }
             deletingSelection = false
-            guard visible, tabActive, selecting else { return }
+            guard visible, tabActive, scope == model.scope else { return }
+            guard let failures else {
+                model.setSelection([])
+                deletionChanged = true
+                return
+            }
+            guard selecting else { return }
             if failures == 0 { setSelecting(false) }
             else { selectionDeleteFailures = failures }
         }
@@ -703,6 +729,7 @@ private struct DownloadActionsMenu: View, Equatable {
             Button("暂停所有任务", systemImage: "pause") { perform(.pause) }.disabled(!canPause)
             Button("继续所有任务", systemImage: "play") { perform(.resume) }.disabled(!canResume)
             Button("更新下载信息…", systemImage: "info.circle", action: refreshInfo)
+                .disabled(!hasItems)
             Menu("转换存储格式", systemImage: "doc.zipper") {
                 Button("未分组…") { convert(.init(title: "未分组", target: .unfiled)) }
                 ForEach(folders, id: \.id) { folder in

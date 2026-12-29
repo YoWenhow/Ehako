@@ -2,7 +2,7 @@ import Foundation
 import Synchronization
 import Testing
 import ErosCore
-import ErosPersistence
+@testable import ErosPersistence
 import ErosServices
 
 private struct ListDownloadFixture {
@@ -85,7 +85,149 @@ private actor HeldFileCheck {
     }
 }
 
+private extension SQLiteDatabase {
+    func damageDetailFixture(id: GalleryID, account: AccountID) throws {
+        let key: [SQLValue] = [.text(account.value.uuidString), .integer(id.value)]
+        try connection.execute("UPDATE local_favorites SET payload=X'00' WHERE account=? AND gid=?", key)
+        try connection.execute("UPDATE reading_progress SET payload=X'00' WHERE account=? AND gid=?", key)
+    }
+}
+
 struct GalleryDownloadListStatusTests {
+    @MainActor @Test func favoriteReloadCanReplaceACancelledReadBeforeItReturns() async throws {
+        actor Sessions: SessionProvider {
+            let scope: SessionScope
+            var held: CheckedContinuation<Void, Never>?
+            var waiting: Bool { held != nil }
+            private var first = true
+            init(_ scope: SessionScope) { self.scope = scope }
+            func current() async -> SessionState {
+                if first {
+                    first = false
+                    await withCheckedContinuation { held = $0 }
+                }
+                return SessionState(scope: scope, authentication: .authenticated)
+            }
+            func release() { held?.resume(); held = nil }
+        }
+        let f = try await ListDownloadFixture()
+        defer { f.remove() }
+        let sessions = Sessions(f.scope)
+        let local = GalleryDetailLocalState(galleryID: f.gallery, scope: f.scope, database: f.database, sessions: sessions)
+        let old = Task { await local.loadFavorite() }
+        defer { old.cancel(); Task { await sessions.release() } }
+        try #require(await waitUntil { await sessions.waiting })
+        old.cancel()
+        await local.loadFavorite()
+        #expect(local.favorite == false && !local.favoriteBusy)
+        await sessions.release()
+        await old.value
+        #expect(local.favorite == false && !local.favoriteFailed)
+        await f.database.close()
+    }
+
+    @MainActor @Test func detailReadsOneGalleryAcrossSitesAndUnknownDoesNotInvertFavorite() async throws {
+        let fixture = try await ListDownloadFixture()
+        defer { fixture.remove() }
+        let db = fixture.database, scope = fixture.scope, account = scope.storage.accountID
+        let otherSite = StorageScope(accountID: account, site: .ex)
+        let otherAccount = StorageScope(accountID: AccountID(UUID()), site: .eh)
+        let sessions = ListSessions(scope)
+        let state = GalleryDetailLocalState(galleryID: fixture.gallery, scope: scope,
+                                            database: db, sessions: sessions)
+        func entry(_ storage: StorageScope, _ id: GalleryID) throws -> GallerySummary {
+            try GallerySummary(reference: GalleryReference(key: .init(site: storage.site, galleryID: id),
+                token: SensitiveText("synthetic")), title: "synthetic", pageCount: NonnegativeCount(20))
+        }
+        func save(_ storage: StorageScope, _ id: GalleryID, _ time: Double, _ page: Int) async throws {
+            try await db.saveGallery(entry(storage, id), scope: storage)
+            try await db.saveProgress(ReadingProgress(scope: storage, galleryID: id, index: PageIndex(page),
+                fraction: UnitFraction(0), readingMode: .vertical, updatedAt: Date(timeIntervalSince1970: time)))
+        }
+        let target = try entry(scope.storage, fixture.gallery), unrelated = try GalleryID(101)
+        #expect(state.progress == .loading)
+        #expect(state.favorite == nil)
+        await state.setFavorite(target, saved: true)
+        #expect(try await !db.hasAccountFavorite(galleryID: fixture.gallery, account: account))
+        for (storage, id) in [(scope.storage, unrelated), (otherAccount, fixture.gallery)] {
+            try await db.saveAccountFavorite(LocalFavorite(scope: storage, summary: entry(storage, id), savedAt: Date()))
+            try await save(storage, id, 200, 10)
+        }
+        try await db.damageDetailFixture(id: unrelated, account: account)
+        await state.loadFavorite()
+        #expect(state.favorite == false)
+        let observe = Task { await state.observeProgress() }
+        defer { observe.cancel() }
+        try #require(await waitUntil { state.progress == .none })
+        try await save(scope.storage, fixture.gallery, 100.001, 1)
+        try await save(otherSite, fixture.gallery, 100.002, 2)
+        let exPage = try PageIndex(2), ehPage = try PageIndex(3)
+        try #require(await waitUntil { state.progress == .saved(exPage) })
+        try await save(scope.storage, fixture.gallery, 100.002, 3)
+        try #require(await waitUntil { state.progress == .saved(ehPage) })
+        try await db.saveAccountFavorite(LocalFavorite(scope: otherSite, summary: entry(otherSite, fixture.gallery), savedAt: Date()))
+        await state.loadFavorite()
+        #expect(state.favorite == true)
+        await state.setFavorite(target, saved: false)
+        #expect(state.favorite == false)
+        #expect(try await db.hasAccountFavorite(galleryID: fixture.gallery, account: otherAccount.accountID))
+        await state.setFavorite(target, saved: true)
+        #expect(state.favorite == true)
+        await sessions.setFailure(true)
+        await state.loadFavorite()
+        #expect(state.favorite == nil && state.favoriteFailed)
+        await state.setFavorite(target, saved: false)
+        #expect(try await db.hasAccountFavorite(galleryID: fixture.gallery, account: account))
+        await sessions.setFailure(false)
+        await state.loadFavorite()
+        #expect(state.favorite == true && !state.favoriteFailed)
+        observe.cancel()
+        await observe.value
+        try await db.damageDetailFixture(id: fixture.gallery, account: account)
+        await state.loadFavorite()
+        #expect(state.favorite == nil && state.favoriteFailed)
+        let failed = Task { await state.observeProgress() }
+        defer { failed.cancel() }
+        try #require(await waitUntil { state.progress == .failed })
+        try await db.removeAccountProgress(galleryID: fixture.gallery, account: account)
+        let retry = Task { await state.observeProgress() }
+        defer { retry.cancel() }
+        try #require(await waitUntil { state.progress == .none })
+        retry.cancel()
+        await retry.value
+        await db.close()
+    }
+
+    @MainActor @Test func detailObservesPageAndArchiveChangesWithoutPolling() async throws {
+        let f = try await ListDownloadFixture()
+        defer { f.remove() }
+        let db = f.database, sessions = ListSessions(f.scope)
+        let state = GalleryDetailLocalState(galleryID: f.gallery, scope: f.scope, database: db, sessions: sessions)
+        await sessions.setFailure(true)
+        let failed = Task { await state.observeDownloads() }
+        defer { failed.cancel() }
+        try #require(await waitUntil { state.downloadsFailed })
+        await sessions.setFailure(false)
+        let watch = Task { await state.observeDownloads() }
+        defer { watch.cancel() }
+        try #require(await waitUntil { !state.downloadsFailed })
+        let page = try await f.seed(state: .queued)
+        try #require(await waitUntil { state.pages == .queued })
+        let ex = StorageScope(accountID: f.scope.storage.accountID, site: .ex)
+        let archive = try await f.seed(state: .completed, storage: ex, source: .archive, variant: .original)
+        try #require(await waitUntil { state.archives.completedCount == 1 })
+        try await db.removeDownload(jobID: page.job.id, scope: f.scope.storage)
+        try #require(await waitUntil { state.pages == nil && state.archives.completedCount == 1 })
+        try await db.removeDownload(jobID: archive.job.id, scope: ex)
+        try #require(await waitUntil { state.archives.completedCount == 0 })
+        await sessions.change(try f.scope.advanced())
+        await db.invalidateObservedDownloadFiles()
+        try #require(await waitUntil { state.downloadsFailed })
+        watch.cancel()
+        await watch.value
+        await db.close()
+    }
+
     @Test func checksExactManifestAndRestatsBeforeReusingVerifiedFiles() async throws {
         let fixture = try await ListDownloadFixture()
         defer { fixture.remove() }

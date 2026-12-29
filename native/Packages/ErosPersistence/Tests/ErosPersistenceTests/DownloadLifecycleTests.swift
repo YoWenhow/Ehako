@@ -45,6 +45,28 @@ private final class D05Clock: @unchecked Sendable {
         let items = try await db.listItems(target: .all, account: account)
         return try XCTUnwrap(items.first { $0.jobID == id })
     }
+    func testStoredSizeFollowsMediaAcrossInitialReadAndPoll() async throws {
+        let (summary, initial) = try proposed()
+        _ = try await db.insertDownloadWithLibrary(summary: summary, snapshot: initial)
+        let completed = try changed(initial, state: .completed, generation: 1)
+        try await db.updateDownload(completed, expectedGeneration: 1)
+        let id = initial.job.id
+        func verify(_ bytes: Int) async throws {
+            let full = try await item(id)
+            let poll = try await db.pollDownloadLibrary(account: account)
+            let row = try XCTUnwrap(poll.progress.first { $0.jobID == id })
+            XCTAssertEqual(full.storedBytes.value, bytes)
+            XCTAssertEqual(row.storedBytes, full.storedBytes)
+        }
+        try await verify(8)
+        let seal = try DownloadArchiveSeal(count: 2, bytes: 231, digest: String(repeating: "a", count: 64))
+        let packed = DownloadMediaState(revision: UUID(), archive: seal)
+        try await db.switchMedia(completed, expected: DownloadMediaState(), to: packed)
+        try await verify(231)
+        try await db.switchMedia(completed, expected: packed, to: DownloadMediaState(revision: UUID()))
+        try await verify(8)
+    }
+
     func testDownloadTitleAndTagUpdateRollsBackTogether() async throws {
         let (summary, initial) = try proposed()
         _ = try await db.insertDownloadWithLibrary(summary: summary, snapshot: initial)

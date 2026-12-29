@@ -1,7 +1,6 @@
 import SwiftUI
 
-/// A menu Picker hands its option titles to UIKit, which draws them using the system menu color.
-/// Keep the current value and the expanded rows in SwiftUI so both use the same secondary style.
+/// Keep the collapsed value secondary and draw the expanded choices with system primary text.
 struct DownloadSheetPicker<Value: Hashable>: View {
     struct Option: Identifiable {
         let id: Value
@@ -55,15 +54,14 @@ struct DownloadSheetPicker<Value: Hashable>: View {
                     expanded = false
                     if isEnabled { select(item.id) }
                 } label: {
-                    HStack(spacing: 12) {
+                    HStack(spacing: 10) {
+                        Image(systemName: "checkmark").fontWeight(.semibold)
+                            .opacity(item.id == selection ? 1 : 0).accessibilityHidden(true)
                         Image(systemName: item.symbol).frame(width: 22).accessibilityHidden(true)
                         Text(verbatim: item.title).multilineTextAlignment(.leading)
                         Spacer(minLength: 0)
-                        if item.id == selection {
-                            Image(systemName: "checkmark").fontWeight(.semibold).accessibilityHidden(true)
-                        }
                     }
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(.primary)
                     .padding(.horizontal, 16).padding(.vertical, 8)
                     .frame(minHeight: 44).contentShape(Rectangle())
                 }

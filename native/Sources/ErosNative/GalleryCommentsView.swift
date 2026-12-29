@@ -37,6 +37,9 @@ struct GalleryCommentsView: View {
                 }
                 if let failure { Text(failure).foregroundStyle(.red) }
                 if let mutations, !mutations.message.isEmpty { Text(mutations.message).font(.footnote).foregroundStyle(.secondary) }
+                if let mutations, mutations.preparation == .retry {
+                    Button("重试读取本地草稿") { Task { await mutations.load() } }.appAccentTint()
+                }
                 if let page = mutations?.page ?? page {
                     if page.hasOwnCommentWithoutVoting {
                         Text("本画廊已有你的评论，网站不再允许赞或踩。").font(.footnote).foregroundStyle(.secondary)
@@ -52,7 +55,7 @@ struct GalleryCommentsView: View {
                         Button("查看待核对评论") { revealedVerificationID = id }.appAccentTint()
                     }
                     ForEach(visible) { comment in
-                        CommentRow(comment:comment,receipt:mutations?.votes[comment.id],busy:loading || mutations == nil || mutations?.busy == true || mutations?.unresolved == true,readOnly:readOnly) { direction in
+                        CommentRow(comment:comment,receipt:mutations?.votes[comment.id],busy: loading || mutations?.canEdit != true, readOnly: readOnly) { direction in
                             Task { await mutations?.vote(id:comment.id,direction:direction) }
                         } reply: {
                             Task { if await mutations?.prepareReply(commentID:comment.id) == true { showComposer=true } }
@@ -95,7 +98,7 @@ struct GalleryCommentsView: View {
         }
         .navigationTitle("评论").navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            if !readOnly { Button { showComposer=true } label: { Label(mutations?.unresolved == true ? "核对操作" : "写评论",systemImage:mutations?.unresolved == true ? "exclamationmark.bubble" : "square.and.pencil") }.disabled(loading || mutations == nil || mutations?.busy == true) }
+            if !readOnly { Button { showComposer=true } label: { Label(mutations?.unresolved == true ? "核对操作" : "写评论",systemImage:mutations?.unresolved == true ? "exclamationmark.bubble" : "square.and.pencil") }.disabled(loading || mutations?.canOpenComposer != true) }
             Button { retry += 1 } label: { Label("刷新",systemImage:"arrow.clockwise") }.disabled(loading || mutations?.busy == true)
         }
         .sheet(isPresented:$showComposer) { if let mutations { CommentComposerSheet(model:mutations) } }
@@ -104,7 +107,8 @@ struct GalleryCommentsView: View {
             if page == nil {await refresh()}
             guard !Task.isCancelled,mutations == nil, let request=try? GalleryRequest(reference:reference,scope:scope) else { return }
             let value=CommentMutationModel(request:request,service:services.commentMutations,store:services.commentDrafts,sessions:services.sessions,page:page)
-            await value.load();guard !Task.isCancelled else { return };mutations=value
+            mutations = value
+            await value.load()
         }
         .alert("无法保存本地屏蔽规则", isPresented: $authorRuleError) {
             Button("好", role: .cancel) {}

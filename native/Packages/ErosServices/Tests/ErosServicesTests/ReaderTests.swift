@@ -2,7 +2,7 @@ import Foundation
 import XCTest
 import Testing
 import ErosCore
-import ErosServices
+@testable import ErosServices
 import ErosNetworking
 import ErosPersistence
 
@@ -1033,5 +1033,138 @@ extension ReaderProgressLifecycleTests {
         #expect(saved?.index == (try PageIndex(0)))
         #expect(saved?.fraction == (try UnitFraction(0.6)))
         await f.database.close()
+    }
+}
+
+private actor OriginPageWire: HTTPTransport {
+    let origin: URL
+    let handshake: Bool
+    var sent: [HTTPRequest] = []
+    var pageCalls = 0
+    static let png = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=")!
+    init(origin: URL, handshake: Bool) { self.origin = origin; self.handshake = handshake }
+    func send(request: HTTPRequest) throws -> HTTPResponse {
+        sent.append(request)
+        if request.url.path.hasPrefix("/h/") { throw AppError.transport(code: -1200) }
+        if request.url.path.hasPrefix("/om/") {
+            return try HTTPResponse(requestID: request.id, scope: request.scope, status: 200,
+                headers: ["Content-Type":"image/png"], body: Self.png, finalURL: request.url)
+        }
+        if request.url.path == "/api.php", request.method == .post,
+           let body = request.body, let query = try JSONSerialization.jsonObject(with: body) as? [String: Any],
+           query["method"] as? String == "showpage", query["page"] as? Int == 16 {
+            let json = try JSONSerialization.data(withJSONObject: [
+                "p": 16, "x": 1, "y": 1, "i3": "<img src=\"\(syntheticLongOriginImage.absoluteString)\">",
+                "i5": "<a href='/g/42/synthetic/'>gallery</a>", "i6": "<a onclick=\"nl('source16')\">next</a>"
+            ])
+            return try HTTPResponse(requestID: request.id, scope: request.scope, status: 200,
+                headers: ["Content-Type":"application/json"], body: json, finalURL: request.url)
+        }
+        guard request.url.path == "/s/synthetic/42-15" else { throw AppError.notFound }
+        pageCalls += 1
+        let address = handshake && pageCalls == 1
+            ? "https://synthetic.reader.hath.network:6968/h/a/b/first.png" : origin.absoluteString
+        let html = """
+        <html><body><div id="i2"><div class="sn"><div><span>15</span><span>25</span></div></div>
+        <div>synthetic :: 1 x 1</div></div><div id="i3"><img id="img" src="\(address)"></div>
+        <div id="i5"><div><a href="/g/42/synthetic/">gallery</a></div></div>
+        <a onclick="nl('source15')">reload</a><script>var showkey = "synthetic";</script></body></html>
+        """
+        return try HTTPResponse(requestID: request.id, scope: request.scope, status: 200,
+            headers: ["Content-Type":"text/html"], body: Data(html.utf8), finalURL: request.url)
+    }
+}
+
+extension ReaderTests {
+    func testLiveReaderOriginOnPage15AndSamePageHandshakeFallback() async throws {
+        let resampled = try XCTUnwrap(URL(string: syntheticLongOriginImage.absoluteString.replacingOccurrences(
+            of: "/x/0/", with: "/" + String(repeating: "b", count: 40) + "-800-320-480-wbp/320/")))
+        for (handshake, url) in [(false, syntheticOriginImage), (true, resampled)] {
+            let directory = try root()
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let wire = OriginPageWire(origin: url, handshake: handshake)
+            let sessions = MutableSessionProvider(SessionState(scope: scope, authentication: .authenticated))
+            let resolver = LiveImagePageResolver(client: HTTPClient(transport: wire), sessions: sessions)
+            let pipeline = ImagePipeline(resolver: resolver, sessions: sessions, cacheRoot: directory, transport: wire)
+            let document = ReaderDocument(reference: try reference(), scope: scope, repository: ReaderRepository())
+            do {
+                let result = try await pipeline.load(document: document, index: PageIndex(14))
+                XCTAssertEqual(result, OriginPageWire.png)
+            } catch {
+                XCTFail("Page 15, handshake \(handshake): \(error)")
+            }
+            let calls = await wire.sent
+            let pages = calls.filter { $0.url.path.hasPrefix("/s/") }
+            let media = calls.filter { $0.url.path.hasPrefix("/om/") }
+            XCTAssertEqual(pages.count, handshake ? 2 : 1)
+            XCTAssertEqual(pages.last?.url.query, handshake ? "nl=source15" : nil)
+            XCTAssertEqual(media.count, 1)
+            XCTAssertEqual(media.first?.url, url)
+            XCTAssertEqual(media.first?.headers, ["Accept": "image/*"])
+            XCTAssertEqual(calls.count, handshake ? 4 : 2)
+        }
+    }
+}
+
+private struct UnverifiedOriginResolver: ImagePageResolver {
+    func resolve(request: ImageResolutionRequest) async throws -> ResolvedImage {
+        try ResolvedImage(page: request.page, scope: request.scope, url: syntheticOriginImage, resolvedAt: Date())
+    }
+}
+
+extension ReaderTests {
+    func testCachedOriginNeedsFreshHTMLAndShowPagePrefetchNeverAdvancesHistory() async throws {
+        let directory = try root()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let db = try await SQLiteDatabase.open(url: directory.appendingPathComponent("progress.sqlite"))
+        let state = SessionState(scope: scope, authentication: .authenticated)
+        let sessions = MutableSessionProvider(state)
+        let document = ReaderDocument(reference: try reference(), scope: scope, repository: ReaderRepository())
+        let index = try PageIndex(14), next = try PageIndex(15)
+        let page = try await document.page(at: index)
+        let cache = PageCache(root: directory.appendingPathComponent("pages"))
+        let key = try XCTUnwrap(PageCache.Key(state: state, reference: page.reference,
+                                             kind: "image:14", requestURL: page.pageURL))
+        await cache.save(CachedImagePage(url: syntheticLongOriginImage, resolvedAt: Date()), ticket: cache.begin(key))
+        let stored = await cache.load(CachedImagePage.self, key)
+        XCTAssertNotNil(stored)
+        let wire = OriginPageWire(origin: syntheticOriginImage, handshake: false)
+        let resolver = LiveImagePageResolver(client: HTTPClient(transport: wire), sessions: sessions, pageCache: cache)
+        let pipeline = ImagePipeline(resolver: resolver, sessions: sessions,
+            cacheRoot: directory.appendingPathComponent("images"), transport: wire)
+        let model = ReaderViewModel(document: document, pipeline: pipeline, database: db, sessions: sessions, index: index)
+        let decoded = await model.loadDecoded(index: index) { data in
+            guard data == OriginPageWire.png else { throw ReaderDecodeFailure.pixels }
+            return true
+        }
+        XCTAssertEqual(decoded, true)
+        let before = try await db.progress(galleryID: reference().key.galleryID, scope: scope.storage)
+        XCTAssertNil(before)
+        await model.displayed(index: index)
+        let prefetched = await model.prefetch(index: next)
+        XCTAssertTrue(prefetched)
+        let after = try await db.progress(galleryID: reference().key.galleryID, scope: scope.storage)
+        XCTAssertEqual(after?.index, index)
+        let calls = await wire.sent
+        XCTAssertEqual(calls.map(\.method), [.get, .get, .post, .get])
+        XCTAssertEqual(calls.filter(\.isReaderOrigin).map(\.url), [syntheticOriginImage, syntheticLongOriginImage])
+        let cached = await cache.load(CachedImagePage.self, key)
+        XCTAssertNil(cached)
+        model.stop()
+        await db.close()
+    }
+
+    func testOriginShapeWithoutLivePageProofCannotStartNetwork() async throws {
+        let directory = try root()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let wire = OriginPageWire(origin: syntheticOriginImage, handshake: false)
+        let sessions = MutableSessionProvider(SessionState(scope: scope, authentication: .authenticated))
+        let pipeline = ImagePipeline(resolver: UnverifiedOriginResolver(), sessions: sessions,
+                                     cacheRoot: directory, transport: wire)
+        let document = ReaderDocument(reference: try reference(), scope: scope, repository: ReaderRepository())
+        do { _ = try await pipeline.load(document: document, index: PageIndex(14)); XCTFail() }
+        catch { XCTAssertEqual(error as? ReaderAccessFailure, ReaderAccessFailure(.mediaAddress)) }
+        let calls = await wire.sent
+        XCTAssertTrue(calls.isEmpty)
     }
 }

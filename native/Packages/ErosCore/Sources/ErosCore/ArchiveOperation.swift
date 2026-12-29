@@ -11,11 +11,30 @@ public enum ArchiveTransferReason: String, Codable, Sendable {
     case invalidContent, pageCount, pageOrder, unsupportedFile, noImages, imageDecode
     case storageFull, sessionChanged, interrupted, other
 }
+/// Detail codes for the existing importFiles / invalidContent issue.
+public enum ArchivePublicationIssue: Int, Sendable {
+    case directory = 1, receipt = 2, read = 3, changed = 4, digest = 5, image = 6
+    public var diagnostic: AppDiagnosticCode {
+        switch self {
+        case .directory: AppDiagnosticCode("ARCHIVE_DIRECTORY")
+        case .receipt: AppDiagnosticCode("ARCHIVE_RECEIPT")
+        case .read: AppDiagnosticCode("ARCHIVE_PAGE_READ")
+        case .changed: AppDiagnosticCode("ARCHIVE_PAGE_CTIME")
+        case .digest: AppDiagnosticCode("ARCHIVE_PAGE_DIGEST")
+        case .image: AppDiagnosticCode("ARCHIVE_PAGE_IMAGE")
+        }
+    }
+}
+
 /// Only a stage and numeric status/error code are retained. Signed addresses and response text are never persisted.
 public struct ArchiveTransferIssue: Codable, Equatable, Sendable {
     public let phase: ArchiveTransferPhase
     public let reason: ArchiveTransferReason
     public let code: Int?
+    public var publicationIssue: ArchivePublicationIssue? {
+        guard phase == .importFiles, reason == .invalidContent, let code else { return nil }
+        return ArchivePublicationIssue(rawValue: code)
+    }
     /// True only when an already downloaded ZIP was kept in the private staging directory.
     public let retainedArchive: Bool?
     public init(phase: ArchiveTransferPhase, reason: ArchiveTransferReason, code: Int? = nil,

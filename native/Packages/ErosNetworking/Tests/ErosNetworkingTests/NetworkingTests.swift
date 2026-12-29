@@ -1102,3 +1102,93 @@ private final class OpenArchiveResponse: URLProtocol {
     }
     override func stopLoading() {}
 }
+
+extension NetworkingTests {
+    private func parsedOrigin() throws -> (ParsedImagePage, ImageResolutionRequest) {
+        let ref = try GalleryReference(key: GalleryKey(site: .eh, galleryID: GalleryID(42)),
+                                       token: SensitiveText("synthetic"))
+        let page = try ReaderPage(reference: ref, index: PageIndex(14),
+                                  pageURL: XCTUnwrap(URL(string: "https://e-hentai.org/s/synthetic/42-15")))
+        let resolution = try ImageResolutionRequest(page: page, scope: scope, reason: .initial)
+        let address = "https://abcdefghij.hath.network/om/42/" + String(repeating: "a", count: 40) +
+            "-1024-320-480-png/x/0/syntheticdispatch/image.png"
+        let html = """
+        <div id="i2"><div class="sn"><div><span>15</span><span>25</span></div></div>
+        <div>test :: 1 x 1</div></div><div id="i3"><img id="img" src="\(address)"></div>
+        <div id="i5"><div><a href="/g/42/synthetic/">test</a></div></div>
+        """
+        let response = try HTTPResponse(requestID: UUID(), scope: scope, status: 200,
+            headers: ["Content-Type":"text/html"], body: Data(html.utf8), finalURL: page.pageURL)
+        return try (ImagePageParser().parse(response, request: resolution, resolvedAt: Date()), resolution)
+    }
+
+    func testOriginProofIsBoundToSessionPageAndNonserializedRequest() async throws {
+        let (parsed, input) = try parsedOrigin()
+        let policy = NetworkPolicy(allowHathReaderImages: true)
+        let approved = try HTTPRequest(readerOrigin: parsed, for: input)
+        try policy.validate(approved)
+        XCTAssertThrowsError(try NetworkPolicy(allowHathThumbnailSprites: true).validate(approved))
+        XCTAssertThrowsError(try policy.validate(approved.url, scope: scope, allowMedia: true))
+        let copy = HTTPRequest(id: approved.id, scope: scope, url: approved.url, method: .get, headers: approved.headers)
+        XCTAssertThrowsError(try policy.validate(copy))
+        let saved = try JSONDecoder().decode(HTTPRequest.self, from: JSONEncoder().encode(approved))
+        XCTAssertEqual(saved, copy)
+        XCTAssertThrowsError(try policy.validate(saved))
+        let wrongKey = try ReaderPage(reference: input.page.reference, index: PageIndex(14),
+            pageURL: XCTUnwrap(URL(string: "https://e-hentai.org/s/different/42-15")))
+        let other = try ReaderPage(reference: input.page.reference, index: PageIndex(15),
+            pageURL: XCTUnwrap(URL(string: "https://e-hentai.org/s/synthetic/42-16")))
+        let outdated = try ImageResolutionRequest(page: input.page, scope: scope.advanced(), reason: .initial)
+        let foreign = SessionScope(storage: StorageScope(accountID: AccountID(UUID()), site: .eh), generation: 1)
+        for mismatch in try [outdated, ImageResolutionRequest(page: wrongKey, scope: scope, reason: .initial),
+                             ImageResolutionRequest(page: other, scope: scope, reason: .initial),
+                             ImageResolutionRequest(page: input.page, scope: foreign, reason: .initial)] {
+            XCTAssertThrowsError(try HTTPRequest(readerOrigin: parsed, for: mismatch))
+        }
+        let classifier = ResponseClassifier(policy: policy)
+        let substituted = try HTTPResponse(requestID: approved.id, scope: scope, status: 200,
+            headers: ["Content-Type":"image/png"], body: Data([1]),
+            finalURL: XCTUnwrap(URL(string: "https://abcdefghij.hath.network/h/42/transfer/image.png")))
+        XCTAssertThrowsError(try classifier.validate(substituted, request: approved, kind: .image, now: Date()))
+    }
+
+    func testOriginUsesBoundedTransportAndCannotAuthorizeAnyRedirect() async throws {
+        let (parsed, input) = try parsedOrigin()
+        let policy = NetworkPolicy(allowHathReaderImages: true)
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [StubProtocol.self]
+        let transport = BoundedImageTransport(policy: policy, maximumBytes: 8, configuration: config)
+        let client = HTTPClient(transport: transport, policy: policy)
+        let request = try HTTPRequest(readerOrigin: parsed, for: input)
+        let image = (200, ["Content-Type":"image/png"], Data([1,2,3,4]))
+        StubProtocol.state.reset([image])
+        let response = try await client.send(request, expecting: .image)
+        XCTAssertEqual(response.finalURL, request.url)
+        let sent = try XCTUnwrap(StubProtocol.state.captured().first)
+        for key in ["Cookie", "Authorization", "Referer"] { XCTAssertNil(sent.value(forHTTPHeaderField: key)) }
+        for location in [request.url.absoluteString, "/h/a/b/next.png", "https://exhentai.org/"] {
+            StubProtocol.state.reset([(302, ["Location":location], Data()), image])
+            do { _ = try await transport.send(request: request); XCTFail("Followed a restricted redirect") }
+            catch { XCTAssertEqual(error as? ReaderAccessFailure, ReaderAccessFailure(.redirectAddress)) }
+            XCTAssertEqual(StubProtocol.state.captured().count, 1)
+        }
+        let ordinary = HTTPRequest(id: UUID(), scope: scope, url: URL(string: "https://abcdefghij.hath.network/h/a/b/i.png")!,
+                                   method: .get, headers: ["Accept":"image/*"])
+        StubProtocol.state.reset([(302, ["Location":request.url.absoluteString], Data()), image])
+        do { _ = try await transport.send(request: ordinary); XCTFail() }
+        catch { XCTAssertEqual(error as? ReaderAccessFailure, ReaderAccessFailure(.redirectAddress)) }
+        XCTAssertEqual(StubProtocol.state.captured().count, 1)
+        for (status, mime, bytes, expected) in [
+            (200, "image/png", Data(repeating: 1, count: 9), AppError.unsupportedContent),
+            (200, "text/html", Data([1,2]), .unsupportedContent),
+            (200, "image/png", Data("<html>".utf8), .unsupportedContent),
+            (401, "text/html", Data([1]), .authenticationRequired),
+            (509, "text/html", Data([1]), .quotaExceeded)
+        ] {
+            StubProtocol.state.reset([(status, ["Content-Type":mime], bytes)])
+            do { _ = try await client.send(request, expecting: .image); XCTFail() }
+            catch { XCTAssertEqual(error as? AppError, expected) }
+            XCTAssertEqual(StubProtocol.state.captured().count, 1)
+        }
+    }
+}

@@ -48,8 +48,14 @@ public struct StorageDocuments: Sendable {
         return try encoder.encode(value)
     }
 
+    /// Only a stable descriptor, path, length and byte count can report this distinction.
+    struct StatusChanged: Error {}
+
+    // Tests change actual files after the read and before the final path check.
+    @TaskLocal static var observePublicationRead: (@Sendable (URL) throws -> Void)?
+
     /// Bounded, no-follow admission for Files and user-selected material.
-    static func read(_ url: URL, maximumBytes: Int) throws -> Data {
+    static func read(_ url: URL, maximumBytes: Int, reportStatusChange: Bool = false) throws -> Data {
         guard url.isFileURL else { throw StorageDocumentError.invalidFile }
         let parent = open(url.deletingLastPathComponent().path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
         guard parent >= 0 else { throw StorageDocumentError.invalidFile }
@@ -66,10 +72,12 @@ public struct StorageDocuments: Sendable {
             try Task.checkCancellation()
             result.append(part)
         }
+        if reportStatusChange { try observePublicationRead?(url) }
         var current = stat()
         guard result.count == initial.st_size,
               fstatat(parent, url.lastPathComponent, &current, AT_SYMLINK_NOFOLLOW) == 0,
-              initial.st_ino == current.st_ino, initial.st_dev == current.st_dev, initial.st_size == current.st_size else {
+              initial.st_ino == current.st_ino, initial.st_dev == current.st_dev, initial.st_size == current.st_size,
+              !reportStatusChange || (initial.st_nlink == 1 && current.st_nlink == 1) else {
             throw StorageDocumentError.invalidFile
         }
         #if canImport(Darwin)
@@ -77,7 +85,10 @@ public struct StorageDocuments: Sendable {
         #else
         let before = initial.st_ctim, after = current.st_ctim
         #endif
-        guard before.tv_sec == after.tv_sec, before.tv_nsec == after.tv_nsec else { throw StorageDocumentError.invalidFile }
+        guard before.tv_sec == after.tv_sec, before.tv_nsec == after.tv_nsec else {
+            if reportStatusChange { throw StatusChanged() }
+            throw StorageDocumentError.invalidFile
+        }
         return result
     }
 }

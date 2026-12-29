@@ -3,7 +3,7 @@ import Observation
 import ErosCore
 import ErosPersistence
 
-public struct HistoryEntry: Identifiable, Sendable {
+public struct HistoryEntry: Identifiable, Equatable, Sendable {
     public var id: GalleryID { progress.galleryID }
     public let summary: GallerySummary
     public let progress: ReadingProgress
@@ -13,48 +13,30 @@ public struct HistoryEntry: Identifiable, Sendable {
 }
 
 @MainActor @Observable public final class HistoryViewModel {
-    public private(set) var items: [HistoryEntry] = []
-    public private(set) var dataRevision = UUID()
-    public private(set) var searching = false
-    private var matches: [HistoryEntry]?
-    private var searchID = UUID()
-    public var results: [HistoryEntry] { matches ?? items }
+    private let list = GalleryListSearch<HistoryEntry>(.history) { $0.summary }
+    public var items: [HistoryEntry] { list.items }
+    public var searchRevision: UUID { list.revision }
+    public var searching: Bool { list.searching }
+    public var searchFailure: AppError? { list.failure }
+    public var results: [HistoryEntry] { list.results }
+    public private(set) var hasLoaded = false
 
-    public func search(_ query: String) async {
-        guard !Task.isCancelled else { return }
-        let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        let id = UUID(), version = dataRevision
-        searchID = id
-        searching = !term.isEmpty
-        guard !term.isEmpty else { matches = nil; return }
-        defer { if id == searchID { searching = false } }
-        do {
-            let filtered = try await Self.match(items, term: term)
-            try await sessions.check(scope)
-            guard !Task.isCancelled, id == searchID, version == dataRevision else { return }
-            matches = filtered
-        } catch {
-            if id == searchID && !Task.isCancelled { matches = [] }
-        }
+    public func results(for term: String) -> [HistoryEntry] {
+        term.isEmpty ? items : (list.term == term ? list.results : [])
     }
-
-    @concurrent private static func match(_ entries: [HistoryEntry], term: String) async throws -> [HistoryEntry] {
-        try entries.filter { entry in
-            try Task.checkCancellation()
-            let value = entry.summary
-            if value.titleContains(term) || value.uploader?.localizedStandardContains(term) == true { return true }
-            return ((value.completeRuleTags ?? []) + (value.listTags ?? [])).contains { group in
-                group.tags.contains { tag in
-                    tag.localizedStandardContains(term) ||
-                    (group.namespace.map { "\($0):\(tag)".localizedStandardContains(term) } ?? false)
-                }
-            }
-        }
+    public func searchComplete(_ term: String) -> Bool { list.complete(term) }
+    public func search(_ query: String, delay: Duration? = nil) async {
+        guard error != .staleSession else { return }
+        await list.search(query, delay: delay, sessions: sessions, scope: scope)
+        if list.failure == .staleSession { invalidateSession() }
     }
-
-    private func invalidateSearch() {
-        dataRevision = UUID()
-        if matches != nil { matches = [] }
+    private func invalidateSession() {
+        stopMetadata()
+        revision = UUID()
+        loading = false
+        mayResolveTitles = false
+        error = .staleSession
+        list.reset()
     }
 
     public private(set) var loading = false
@@ -87,8 +69,9 @@ public struct HistoryEntry: Identifiable, Sendable {
         let updates = await database.watchAccountProgress(account: scope.storage.accountID)
         for await _ in updates {
             guard !Task.isCancelled else { return }
-            // A removal or clear already reloads the committed list before it finishes.
-            guard !changing else { continue }
+            // The mutation starts a read after its own commit. Once that read is in flight,
+            // a new subscription or later save must be able to supersede its snapshot.
+            guard !changing || loading else { continue }
             await load()
             if error == .staleSession { return }
         }
@@ -117,8 +100,7 @@ public struct HistoryEntry: Identifiable, Sendable {
                 if items.isEmpty, !result.isEmpty, records.count > start + batch.count {
                     try await sessions.check(scope)
                     guard ticket == revision, !Task.isCancelled else { return }
-                    items = result
-                    invalidateSearch()
+                    list.replace(with: result)
                 }
             }
             let session = try await sessions.provider.current()
@@ -130,8 +112,8 @@ public struct HistoryEntry: Identifiable, Sendable {
                 attempted.removeAll()
                 completedMetadata.removeAll()
                 metadataFailures.removeAll()
-                items = result
-                invalidateSearch()
+                list.replace(with: result)
+                hasLoaded = true
                 error = unreadableSummary ? .parseMismatch : nil
                 AppLog.shared.scheduleOperation(area: "history", phase: "load",
                     outcome: unreadableSummary ? .recovered(AppDiagnosticCode("HISTORY_SUMMARY_PARTIAL")) : .succeeded,
@@ -144,7 +126,7 @@ public struct HistoryEntry: Identifiable, Sendable {
             if ticket == revision {
                 mayResolveTitles = false
                 self.error = error as? AppError ?? .unsupportedContent
-                if self.error == .staleSession { items = []; invalidateSearch() }
+                if self.error == .staleSession { invalidateSession() }
             }
         }
     }
@@ -206,8 +188,9 @@ public struct HistoryEntry: Identifiable, Sendable {
             try await database.saveGallery(summary, scope: scope.storage)
             try await sessions.check(scope)
             guard pass == metadataPass, let index = items.firstIndex(where: { $0.id == id }) else { return }
-            items[index] = HistoryEntry(summary: summary, progress: items[index].progress)
-            invalidateSearch()
+            var updated = items
+            updated[index] = HistoryEntry(summary: summary, progress: updated[index].progress)
+            list.replace(with: updated)
             completedMetadata.insert(id)
         } catch {
             guard pass == metadataPass, !Task.isCancelled else { return }
@@ -234,12 +217,13 @@ public struct HistoryEntry: Identifiable, Sendable {
             if let id { try await database.removeAccountProgress(galleryID: id, account: scope.storage.accountID) }
             else { try await database.clearAccountProgress(account: scope.storage.accountID) }
             try await sessions.check(scope)
+            list.replace(with: id.map { removed in items.filter { $0.id != removed } } ?? [])
             AppLog.shared.scheduleOperation(area: "history", phase: id == nil ? "clear" : "remove", outcome: .succeeded)
             await load()
         } catch {
             AppLog.shared.scheduleOperation(area: "history", phase: id == nil ? "clear" : "remove", outcome: .ended(with: error))
             self.error = error as? AppError ?? .unsupportedContent
-            if self.error == .staleSession { items = []; invalidateSearch() }
+            if self.error == .staleSession { invalidateSession() }
         }
     }
 }

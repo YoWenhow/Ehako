@@ -8,7 +8,12 @@ public enum DownloadLibraryViewError: String, Sendable { case staleSession, conf
     public private(set) var target: DownloadLibraryTarget = .all
     public private(set) var sort = DownloadSort()
     public private(set) var items: [DownloadLibraryItem] = []
-    public private(set) var itemsRevision = UUID()
+    private(set) var searchContent = UUID()
+    private(set) var itemIDs = Set<UUID>()
+    public private(set) var galleryIDs = Set<GalleryID>()
+    var filtered: (query: DownloadListQuery, result: DownloadListResults)?
+    @ObservationIgnored var searchTicket = UUID()
+    @ObservationIgnored var searchNames: (version: String, values: [TagTranslationKey: String])?
     public private(set) var folders: [DownloadFolder] = []
     public private(set) var counts: [DownloadLibraryTarget:Int] = [:]
     public private(set) var selection: Set<UUID> = []
@@ -105,17 +110,46 @@ public enum DownloadLibraryViewError: String, Sendable { case staleSession, conf
         if let snapshot = initialSnapshot {
             self.target = snapshot.target
             sort = snapshot.sort
-            items = snapshot.items
+            replaceItems(snapshot.items)
             folders = snapshot.folders
             counts = snapshot.counts
             hasLoaded = true
         }
     }
-    public func items(matchingTitle fragment: String) -> [DownloadLibraryItem] {
-        fragment.isEmpty ? items : items.filter { $0.summary.titleContains(fragment) }
+
+    public func setSelection(_ ids: Set<UUID>) {
+        let next = ids.intersection(itemIDs)
+        if selection != next { selection = next }
     }
 
-    public func setSelection(_ ids: Set<UUID>) { selection=ids.intersection(Set(items.map(\.jobID))) }
+    private func replaceItems(_ next: [DownloadLibraryItem]) {
+        let sameContent = Self.sameSearchContent(items, next)
+        items = next
+        if sameContent {
+            if let ids = filtered?.result.ids {
+                filtered?.result.items = next.filter { ids.contains($0.jobID) }
+            }
+        } else {
+            itemIDs = Set(next.map(\.jobID))
+            galleryIDs = Set(next.map { $0.summary.reference.key.galleryID })
+            searchContent = UUID()
+            filtered = nil
+            searchNames = nil
+        }
+    }
+
+    private static func sameSearchContent(_ old: [DownloadLibraryItem], _ next: [DownloadLibraryItem]) -> Bool {
+        guard old.count == next.count else { return false }
+        func same(_ a: DownloadLibraryItem, _ b: DownloadLibraryItem) -> Bool {
+            a.summary == b.summary && a.metadata.artists == b.metadata.artists &&
+                a.metadata.groups == b.metadata.groups && a.sourceKind == b.sourceKind && a.variant == b.variant
+        }
+        if zip(old, next).allSatisfy({ $0.jobID == $1.jobID }) {
+            return zip(old, next).allSatisfy(same)
+        }
+        let positions = Dictionary(uniqueKeysWithValues: old.indices.map { (old[$0].jobID, $0) })
+        return next.allSatisfy { item in positions[item.jobID].map { same(old[$0], item) } ?? false }
+    }
     public func setVisibleAnchor(_ id: UUID?) { visibleAnchor=id.flatMap { id in items.contains { $0.jobID == id } ? id : nil } }
     public func markDirty() { dirty=true; dirtyRevision=UUID() }
     public func setScope(_ scope: SessionScope) {
@@ -123,28 +157,30 @@ public enum DownloadLibraryViewError: String, Sendable { case staleSession, conf
         setActivity(visible:false,foreground:false)
         revision=UUID(); loading=false; hasLoaded=false
         batching=false; batchResult=nil; candidates=[:]
-        self.scope=scope; target = .all; sort=DownloadSort(); items=[]; folders=[]; counts=[:]
+        self.scope=scope; target = .all; sort=DownloadSort(); replaceItems([]); folders=[]; counts=[:]
         selection=[]; visibleAnchor=nil; busyIDs=[]; operations=[:]; sortSaving=false; error=nil; dirty=true
     }
     public func selectTarget(_ target: DownloadLibraryTarget) async {
         guard target != self.target else { return }
-        revision=UUID(); hasLoaded=false; self.target=target; selection=[]; visibleAnchor=nil; items=[]; dirty=true
+        revision=UUID(); hasLoaded=false; self.target=target; selection=[]; visibleAnchor=nil; replaceItems([]); dirty=true
         await refresh(force:true)
     }
-    private func check(_ scope: SessionScope) async throws {
-        try Task.checkCancellation()
-        guard try await sessions.current().scope == scope else { throw AppError.staleSession }
-        try Task.checkCancellation()
+    func check(_ scope: SessionScope) async throws {
+        try await SessionGuard(provider: sessions).check(scope)
     }
-    private func present(_ failure: any Error) {
+    func present(_ failure: any Error) {
         if failure as? AppError == .staleSession {
-            error = .staleSession; items=[]; folders=[]; counts=[:]; selection=[]; visibleAnchor=nil
+            error = .staleSession; replaceItems([]); folders=[]; counts=[:]; selection=[]; visibleAnchor=nil
         } else if failure as? DownloadLibraryError == .conflict { error = .conflict }
         else if failure as? DownloadLibraryError == .primaryHasRetainedCopies { error = .primaryHasRetainedCopies }
         else { error = .unavailable }
     }
     public func refresh(force: Bool = false) async {
-        guard busyIDs.isEmpty, !sortSaving else { dirty=true; return }
+        _ = await refreshSnapshot(force: force)
+    }
+
+    func refreshSnapshot(force: Bool) async -> Bool {
+        guard busyIDs.isEmpty, !sortSaving else { dirty=true; return false }
         let ticket=UUID(), scope=scope, target=target, needsFull=force || dirty, dirtyTicket=dirtyRevision
         revision=ticket; loading = !hasLoaded
         defer { if revision == ticket { loading=false } }
@@ -156,7 +192,7 @@ public enum DownloadLibraryViewError: String, Sendable { case staleSession, conf
                 projected = (try? await controller.candidates(scope: scope)) ?? [:]
             } else { projected = [:] }
             try await check(scope)
-            guard revision == ticket, self.scope == scope else { return }
+            guard revision == ticket, self.scope == scope else { return false }
             if candidates != projected { candidates = projected }
             if result.target != self.target { selection=[]; visibleAnchor=nil }
             // Do not invalidate SwiftUI rows during a swipe for identical poll results.
@@ -165,17 +201,18 @@ public enum DownloadLibraryViewError: String, Sendable { case staleSession, conf
             if folders != result.folders { folders=result.folders }
             if counts != result.counts { counts=result.counts }
             if items != result.items {
-                items = result.items
-                itemsRevision = UUID()
-                let ids = Set(items.map(\.jobID))
+                replaceItems(result.items)
+                let ids = itemIDs
                 let retainedSelection = selection.intersection(ids)
                 if retainedSelection != selection { selection = retainedSelection }
                 if let anchor = visibleAnchor, !ids.contains(anchor) { visibleAnchor = nil }
             }
             if dirtyRevision == dirtyTicket { dirty=false }; hasLoaded=true; error=nil
+            return true
         } catch is CancellationError {} catch AppError.cancelled {} catch {
             if revision == ticket, self.scope == scope { present(error) }
         }
+        return false
     }
     public func setSort(_ value: DownloadSort) async {
         guard !sortSaving, busyIDs.isEmpty else { return }
@@ -214,7 +251,8 @@ public enum DownloadLibraryViewError: String, Sendable { case staleSession, conf
         if error == nil, busyIDs.isEmpty { await refresh(force:true) }
     }
     /// Delete only the confirmed IDs still in this list, returning the number left undeleted.
-    public func deleteSelected(_ selection: Set<UUID>) async -> Int {
+    func deleteConfirmed(_ confirmation: DownloadDeleteConfirmation) async -> Int {
+        let selection = confirmation.jobIDs
         guard !sortSaving, busyIDs.isEmpty else { return selection.count }
         let ids = items.map(\.jobID).filter(selection.contains)
         guard let firstID = ids.first else { return 0 }
@@ -229,7 +267,7 @@ public enum DownloadLibraryViewError: String, Sendable { case staleSession, conf
         var staleSession = false
         for id in ids {
             do {
-                try await check(scope)
+                if id != firstID { try await check(scope) }
                 guard operations[id] == operation else { return remaining }
                 try await controls.control(.delete, id: id, scope: scope)
                 try await check(scope)

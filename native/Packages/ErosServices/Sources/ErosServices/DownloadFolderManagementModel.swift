@@ -28,9 +28,7 @@ public enum DownloadFolderManagementError: String, Sendable {
         self.preferences = preferences
     }
     private func check() async throws {
-        try Task.checkCancellation()
-        guard try await sessions.current().scope == scope else { throw AppError.staleSession }
-        try Task.checkCancellation()
+        try await SessionGuard(provider: sessions).check(scope)
     }
     private func perform(_ operation: () async throws -> Void) async -> Bool {
         guard !busy else { return false }

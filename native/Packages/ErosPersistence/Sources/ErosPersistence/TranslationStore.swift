@@ -44,8 +44,9 @@ public actor TranslationStore {
         for key in Set(keys) { if let value=try entry(for:key) { entries[key]=value } }
         return TranslationReadSnapshot(installation:try installation(),entries:entries)
     }
-    /// Search only needs the installed names. Avoid descriptions, artwork and one read per tag.
-    public func searchNames(for keys: Set<TagTranslationKey>) throws -> [TagTranslationKey: String] {
+    /// Lists and searches need names only. Match the committed catalog in the same actor turn.
+    public func searchNames(for keys: Set<TagTranslationKey>, matching expected: TranslationInstallation? = nil) throws -> [TagTranslationKey: String] {
+        if let expected, try installation() != expected { throw CancellationError() }
         let list = Array(keys)
         var names: [TagTranslationKey: String] = [:]
         for offset in stride(from: 0, to: list.count, by: 400) {

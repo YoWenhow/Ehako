@@ -74,9 +74,7 @@ public actor DownloadLibraryRepository: DownloadLibraryReading {
     }
 
     private func check(_ scope: SessionScope) async throws {
-        try Task.checkCancellation()
-        guard try await sessions.current().scope == scope else { throw AppError.staleSession }
-        try Task.checkCancellation()
+        try await SessionGuard(provider: sessions).check(scope)
     }
     /// A gallery list reads its own IDs independently of the download screen snapshot.
     public func galleryDownloadProjections(galleryIDs: Set<GalleryID>, scope: SessionScope) async throws -> [GalleryID: GalleryDownloadProjection] {
@@ -179,9 +177,7 @@ public struct DownloadFolderOverviewReader: DownloadLibraryReading {
     private let sessions: any SessionProvider
     public init(database: SQLiteDatabase, sessions: any SessionProvider) { self.database=database; self.sessions=sessions }
     private func check(_ scope: SessionScope) async throws {
-        try Task.checkCancellation()
-        guard try await sessions.current().scope == scope else { throw AppError.staleSession }
-        try Task.checkCancellation()
+        try await SessionGuard(provider: sessions).check(scope)
     }
     public func load(target: DownloadLibraryTarget, scope: SessionScope, force: Bool) async throws -> DownloadLibraryViewSnapshot {
         guard target == .all else { throw AppError.invalidInput }

@@ -7,7 +7,7 @@ public actor MyTagsCache {
     private let sessions:any SessionProvider
     public init(root:URL,sessions:any SessionProvider) { self.root=root.standardizedFileURL.resolvingSymlinksInPath();self.sessions=sessions }
     private func check(_ scope:SessionScope) async throws {
-        try Task.checkCancellation();guard try await sessions.current().scope==scope else { throw AppError.staleSession };try Task.checkCancellation()
+        try await SessionGuard(provider: sessions).check(scope)
     }
     private func files(scope: SessionScope, setID: String?) throws -> AccountFileLocations {
         if let setID { try MyTagsIdentity.validate(setID, allowZero: true) }

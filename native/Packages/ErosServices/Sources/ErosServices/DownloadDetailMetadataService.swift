@@ -15,9 +15,7 @@ public struct DownloadDetailMetadataService: Sendable {
         self.database = database; self.sessions = sessions
     }
     public func check(scope: SessionScope) async throws {
-        try Task.checkCancellation()
-        guard try await sessions.current().scope == scope else { throw AppError.staleSession }
-        try Task.checkCancellation()
+        try await SessionGuard(provider: sessions).check(scope)
     }
     public func capture(reference: GalleryReference, scope: SessionScope) async throws -> DownloadDetailMetadataTicket {
         try await check(scope: scope); try reference.validate(scope: scope)

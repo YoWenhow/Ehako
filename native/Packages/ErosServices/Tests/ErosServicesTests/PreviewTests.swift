@@ -160,3 +160,130 @@ extension PreviewTests {
         let final=await transport.requests.count;XCTAssertEqual(final,count)
     }
 }
+
+private actor PreviewReadGate: SessionProvider {
+    private var state: SessionState
+    private let pauseAt: Int
+    private var held: CheckedContinuation<Void, Never>?
+    private(set) var reads = 0
+
+    init(scope: SessionScope, pauseAt: Int) {
+        state = SessionState(scope: scope, authentication: .authenticated)
+        self.pauseAt = pauseAt
+    }
+    func current() async -> SessionState {
+        reads += 1
+        if reads == pauseAt { await withCheckedContinuation { held = $0 } }
+        return state
+    }
+    func release(as next: SessionState? = nil) {
+        if let next { state = next }
+        held?.resume()
+        held = nil
+    }
+}
+
+private actor HeldPreviewTransport: HTTPTransport {
+    private var held: CheckedContinuation<Void, Never>?
+    private(set) var calls = 0
+    private(set) var cancelled = false
+    func send(request: HTTPRequest) async throws -> HTTPResponse {
+        calls += 1
+        let index = calls
+        if index == 1 {
+            await withTaskCancellationHandler {
+                await withCheckedContinuation { held = $0 }
+            } onCancel: {
+                Task { await self.markCancelled() }
+            }
+        }
+        return try HTTPResponse(requestID: request.id, scope: request.scope, status: 200,
+            headers: ["Content-Type": "image/webp"], body: Data("RIFFsyntheticWEBP\(index)".utf8), finalURL: request.url)
+    }
+    private func markCancelled() { cancelled = true }
+    func release() { held?.resume(); held = nil }
+}
+
+extension PreviewTests {
+    private func waitForPreview(_ condition: () async -> Bool) async throws {
+        let deadline = ContinuousClock.now + .seconds(3)
+        while !(await condition()) {
+            if ContinuousClock.now > deadline { throw AppError.notFound }
+            await Task.yield()
+        }
+    }
+
+    func testConcurrentMissJoinsBeforeSecondSessionReadAndOneConsumerCanLeave() async throws {
+        let sessions = PreviewReadGate(scope: scope, pauseAt: 2)
+        let transport = HeldPreviewTransport()
+        let loader = PreviewImageLoader(sessions: sessions, policy: PreviewImageLoader.productionPolicy, transport: transport)
+        let first = Task { try await loader.load(url: url, scope: scope) }
+        try await waitForPreview { await sessions.reads == 2 }
+        let other = Task { try await loader.load(url: url, scope: scope) }
+        try await waitForPreview { await sessions.reads >= 3 }
+        await sessions.release()
+        try await waitForPreview { await transport.calls > 0 }
+        first.cancel()
+        await transport.release()
+        do { _ = try await first.value; XCTFail("Cancelled subscriber returned data") }
+        catch is CancellationError {}
+        let bytes = try await other.value
+        let count = await transport.calls, cancelled = await transport.cancelled
+        XCTAssertEqual(count, 1)
+        XCTAssertFalse(cancelled)
+        XCTAssertEqual(bytes, Data("RIFFsyntheticWEBP1".utf8))
+    }
+
+    func testScopeChangeOrOfflineAtDispatchStartsNoTransfer() async throws {
+        for state in [SessionState(scope: try scope.advanced(), authentication: .authenticated),
+                      SessionState(scope: scope, authentication: .needsVerification, permitsNetwork: false)] {
+            let sessions = PreviewReadGate(scope: scope, pauseAt: 2)
+            let transport = PreviewTransport()
+            let loader = PreviewImageLoader(sessions: sessions, policy: PreviewImageLoader.productionPolicy, transport: transport)
+            let task = Task { try await loader.load(url: url, scope: scope) }
+            try await waitForPreview { await sessions.reads == 2 }
+            await sessions.release(as: state)
+            do { _ = try await task.value; XCTFail() }
+            catch { XCTAssertEqual(error as? AppError, state.scope == scope ? .authenticationRequired : .staleSession) }
+            let requests = await transport.requests
+            XCTAssertTrue(requests.isEmpty)
+        }
+    }
+
+    func testClearBeforeRegistrationOrAtCacheCommitRejectsLateData() async throws {
+        for pause in [1, 3] {
+            let sessions = PreviewReadGate(scope: scope, pauseAt: pause)
+            let transport = PreviewTransport()
+            let loader = PreviewImageLoader(sessions: sessions, policy: PreviewImageLoader.productionPolicy, transport: transport)
+            let target = try XCTUnwrap(PreviewImageLoader.publicMirror(for: url))
+            let task = Task { try await loader.load(url: target, scope: scope) }
+            try await waitForPreview { await sessions.reads == pause }
+            await loader.clearCache()
+            await sessions.release()
+            do { _ = try await task.value; XCTFail() } catch is CancellationError {}
+            _ = try await loader.load(url: target, scope: scope)
+            let count = await transport.requests.count
+            XCTAssertEqual(count, pause == 1 ? 1 : 2)
+        }
+    }
+
+    func testCancelLastOrClearThenLateCompletionCannotReplaceNewerWork() async throws {
+        for clear in [true, false] {
+            let sessions = MutableSessionProvider(SessionState(scope: scope, authentication: .authenticated))
+            let transport = HeldPreviewTransport()
+            let loader = PreviewImageLoader(sessions: sessions, policy: PreviewImageLoader.productionPolicy, transport: transport)
+            let task = Task { try await loader.load(url: url, scope: scope) }
+            try await waitForPreview { await transport.calls == 1 }
+            if clear { await loader.clearCache() } else { task.cancel() }
+            try await waitForPreview { await transport.cancelled }
+            let fresh = try await loader.load(url: url, scope: scope)
+            await transport.release()
+            do { _ = try await task.value; XCTFail() } catch {}
+            let cached = try await loader.load(url: url, scope: scope)
+            let calls = await transport.calls
+            XCTAssertEqual(fresh, Data("RIFFsyntheticWEBP2".utf8))
+            XCTAssertEqual(cached, fresh)
+            XCTAssertEqual(calls, 2)
+        }
+    }
+}

@@ -119,7 +119,8 @@ struct OnlineSearchView: View {
             } else if let error = model.preparationError {
                 NativeStateView(title: "暂时无法搜索", message: error, symbol: "exclamationmark.triangle",
                     action: { Task { await model.refresh() } })
-            } else if let search = model.search, let scope = model.state?.scope, let services = model.services {
+            } else if let search = model.search, let scope = model.state?.scope,
+                      search.activeScope == scope, let services = model.services {
                 SearchContentView(search: search, searchNavigation: searchNavigation, scope: scope,
                     previews: model.previews, services: services, page: .root(present: presentSheet, openResults: openResults))
                     .onAppear { search.reloadSavedFilters(scope: scope) }
@@ -183,7 +184,7 @@ private struct SearchContentView: View {
     let page: SearchPage
     @FocusState private var inputFocused: Bool
     @State private var showingAssistance = false
-    @State private var draftOnDeparture: String?
+    @State private var draftOnDeparture: SearchViewModel.Departure?
     @State private var resultSheet: SearchPageSheet?
     @State private var filterError: String?
 
@@ -221,13 +222,17 @@ private struct SearchContentView: View {
         .accessibilityHidden(showingAssistance)
         .allowsHitTesting(!showingAssistance)
         .overlay(alignment: .top) {
-            if showingAssistance {
-                SearchAssistOverlay(draft: search.draft, scope: scope, services: services, choose: submit)
+            if showingAssistance, search.activeScope == scope {
+                SearchAssistOverlay(draft: search.draft, scope: scope, services: services,
+                    isCurrent: { search.activeScope == scope && showingAssistance }, choose: submit)
             }
         }
         .background { Color(uiColor: .systemBackground).ignoresSafeArea() }
         .background(NativeSearchPage(navigation: searchNavigation))
-        .searchable(text: $search.draft, isPresented: $searchNavigation.searchPresented, placement: .navigationBarDrawer(displayMode: .always), prompt: "关键词或搜索表达式")
+        .searchable(text: Binding(get: { search.activeScope == scope ? search.draft : "" },
+            set: { if search.activeScope == scope { search.draft = $0 } }),
+            isPresented: $searchNavigation.searchPresented,
+            placement: .navigationBarDrawer(displayMode: .always), prompt: "关键词或搜索表达式")
         .searchPresentationToolbarBehavior(page.isRoot ? .automatic : .avoidHidingContent)
         .searchFocused($inputFocused)
         .textInputAutocapitalization(.never)
@@ -285,6 +290,7 @@ private struct SearchContentView: View {
     }
 
     private func submit(_ terms: String) {
+        guard search.activeScope == scope else { return }
         #if DEBUG
         NativeUITrace.shared.event("search.submit", ["root": page.isRoot,
             "scopeMatches": search.activeScope == scope, "length": terms.count,
@@ -294,10 +300,12 @@ private struct SearchContentView: View {
         if case .root(_, let openResults) = page {
             guard search.validateDraft(scope: scope) else { return }
             let route = SearchResultsRoute(scope: scope, terms: terms, filters: search.appliedFilters)
+            let submission = search.submissionID
             searchNavigation.perform {
+                guard search.activeScope == scope, search.submissionID == submission else { return }
                 // UIKit owns the push; closing its search presentation here starts a competing dismissal.
                 // Preserve the draft; only a page removed from its native stack ends search.
-                if draftOnDeparture == nil { draftOnDeparture = search.draft }
+                if draftOnDeparture == nil { draftOnDeparture = search.departure(scope: scope) }
                 finishEditing()
                 openResults(route)
             }
@@ -315,10 +323,10 @@ private struct SearchContentView: View {
     private func leaveSearch() {
         searchNavigation.finishDeparture()
         searchNavigation.cancel()
-        if draftOnDeparture == nil { draftOnDeparture = search.draft }
+        if draftOnDeparture == nil { draftOnDeparture = search.departure(scope: scope) }
         finishEditing()
         #if DEBUG
-        NativeUITrace.shared.event("search.depart", ["length": draftOnDeparture?.count ?? 0])
+        NativeUITrace.shared.event("search.depart", ["length": draftOnDeparture?.text.count ?? 0])
         #endif
     }
 
@@ -327,7 +335,8 @@ private struct SearchContentView: View {
         searchNavigation.perform {
             // An interactive return may still be cancelled, and UIKit can clear its search field
             // while settling that transition. Restore only after this page is actually current.
-            search.draft = draftOnDeparture
+            guard self.draftOnDeparture == draftOnDeparture else { return }
+            search.restore(draftOnDeparture)
             self.draftOnDeparture = nil
             #if DEBUG
             NativeUITrace.shared.event("search.restore", ["length": search.draft.count])
@@ -349,6 +358,7 @@ private struct SearchContentView: View {
     }
 
     private func presentTool(_ action: SearchToolContext.Action) {
+        guard search.activeScope == scope else { return }
         let editing = inputFocused || showingAssistance
         let terms = page.isRoot || editing ? search.draft : search.submittedTerms ?? ""
         let presentation = GalleryFeedPresentation(layout: preferences.value.galleryListLayout,

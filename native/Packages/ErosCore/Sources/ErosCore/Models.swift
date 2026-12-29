@@ -671,6 +671,22 @@ public struct HTTPRequest: Codable, Equatable, Sendable {
     public let method: HTTPMethod
     public let headers: [String: String]
     public let body: Data?
+    /// A transient admission on this immutable GET. Decoding or constructing a
+    /// request from its URL, even with the same id, cannot carry the admission.
+    public private(set) var isReaderOrigin = false
+
+    public init(readerOrigin parsed: ParsedImagePage, for resolution: ImageResolutionRequest) throws {
+        let image = parsed.image, page = resolution.page
+        guard image.scope == resolution.scope, image.page.reference == page.reference,
+              image.page.index == page.index, image.page.pageURL.absoluteString == page.pageURL.absoluteString else {
+            throw AppError.scopeMismatch
+        }
+        _ = try ImageParsing.pageKey(page, policy: ParsingPolicy())
+        guard image.headers.isEmpty, HathReaderURL.allowsOriginImage(image.url) else { throw AppError.accessDenied }
+        self.init(id: UUID(), scope: resolution.scope, url: image.url, method: .get, headers: ["Accept": "image/*"])
+        isReaderOrigin = true
+    }
+
     public init(id: UUID, scope: SessionScope, url: URL, method: HTTPMethod, headers: [String: String] = [:], body: Data? = nil) {
         self.id = id
         self.scope = scope

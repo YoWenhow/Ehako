@@ -302,3 +302,165 @@ private actor CommentWire: HTTPTransport {
     }
 
 }
+
+extension CommentMutationTests {
+    private func unresolvedModel(_ c: Context) async throws -> CommentMutationModel {
+        let model = CommentMutationModel(request: c.request, service: c.service, store: c.store, sessions: c.sessions, page: nil)
+        await model.load()
+        model.text = "pending text"
+        await model.post()
+        XCTAssertEqual(model.preparation, .unresolved)
+        return model
+    }
+
+    private func storedFile(_ c: Context) throws -> URL {
+        let entries = FileManager.default.enumerator(at: c.root, includingPropertiesForKeys: nil)
+        return try XCTUnwrap((entries?.allObjects as? [URL])?.first { $0.pathExtension == "json" })
+    }
+
+    func testLatestReadRevokesOldConfirmationDuringWaitAndAfterFailure() async throws {
+        let c = try context([CommentReply(body: html()), CommentReply(body: "", error: -1001),
+                             CommentReply(body: html()), CommentReply(body: "", error: -1001),
+                             CommentReply(body: html())], hold: 4)
+        defer { try? FileManager.default.removeItem(at: c.root) }
+        let model = try await unresolvedModel(c)
+        await model.refreshForConfirmation()
+        XCTAssertTrue(model.canResolve)
+        let task = Task { await model.refreshForConfirmation() }
+        try await wait(c.wire)
+        XCTAssertTrue(model.refreshing)
+        XCTAssertFalse(model.checked)
+        let early = await model.resolve(success: false)
+        XCTAssertFalse(early)
+        await c.wire.release()
+        await task.value
+        let late = await model.resolve(success: true)
+        XCTAssertFalse(late)
+        XCTAssertTrue(model.unresolved)
+        await model.post()
+        await model.refreshForConfirmation()
+        let first = Task { await model.resolve(success: true) }
+        let second = Task { await model.resolve(success: true) }
+        let decisions = await [first.value, second.value]
+        XCTAssertEqual(decisions.filter { $0 }.count, 1)
+        XCTAssertEqual(model.text, "")
+        XCTAssertTrue(model.canEdit)
+        let posts = await c.wire.requests.filter { $0.method == .post }
+        XCTAssertEqual(posts.count, 1)
+    }
+
+    func testDismissAndOperationReplacementAreNotConfirmationEvidence() async throws {
+        for dismiss in [true, false] {
+            let c = try context([CommentReply(body: html()), CommentReply(body: "", error: -1001),
+                                 CommentReply(body: html())], hold: 3)
+            defer { try? FileManager.default.removeItem(at: c.root) }
+            let model = try await unresolvedModel(c)
+            let old = try XCTUnwrap(model.draft?.operationID)
+            let task = Task { await model.refreshForConfirmation() }
+            try await wait(c.wire)
+            if dismiss {
+                model.endConfirmation()
+            } else {
+                _ = try await c.store.resolve(request: c.request, operationID: old, success: false)
+                let next = try CommentMutation(request: c.request, action: .post, text: "different")
+                _ = try await c.store.begin(next)
+                _ = try await c.store.finish(next, state: .unknown, reason: .unconfirmed)
+            }
+            await c.wire.release()
+            await task.value
+            XCTAssertFalse(model.canResolve)
+            let result = await model.resolve(success: false)
+            XCTAssertFalse(result)
+            let reopened = CommentMutationModel(request: c.request, service: c.service, store: c.store, sessions: c.sessions, page: nil)
+            await reopened.load()
+            XCTAssertTrue(reopened.unresolved)
+            XCTAssertFalse(reopened.checked)
+            XCTAssertEqual(reopened.text, dismiss ? "pending text" : "different")
+            let posts = await c.wire.requests.filter { $0.method == .post }
+            XCTAssertEqual(posts.count, 1)
+        }
+    }
+
+    func testFailedDraftWritePreservesEditsWithoutPostingOrDiscarding() async throws {
+        let c = try context([])
+        defer { try? FileManager.default.removeItem(at: c.root) }
+        let lease = StorageLease()
+        let store = CommentDraftStore(root: c.root, sessions: c.sessions, storageLease: lease)
+        _ = try await store.save(text: "old draft", request: c.request)
+        let model = CommentMutationModel(request: c.request, service: c.service, store: store, sessions: c.sessions, page: nil)
+        await model.load()
+        lease.revoke()
+        model.text = "new edits"
+        await model.post()
+        XCTAssertEqual(model.text, "new edits")
+        XCTAssertFalse(model.message.isEmpty)
+        XCTAssertTrue(model.canEdit)
+        let requests = await c.wire.requests
+        XCTAssertTrue(requests.isEmpty)
+
+        model.text = "do not lose"
+        let discarded = await model.discard()
+        XCTAssertFalse(discarded)
+        XCTAssertEqual(model.text, "do not lose")
+        let disk = try await c.store.load(request: c.request)
+        XCTAssertEqual(disk.body, "old draft")
+    }
+
+    func testUnavailableDraftBlocksMutationsUntilExplicitLocalRetry() async throws {
+        let c = try context([CommentReply(body: html()), CommentReply(body: "", error: -1001)])
+        defer { try? FileManager.default.removeItem(at: c.root) }
+        _ = try await c.store.save(text: "saved", request: c.request)
+        let file = try storedFile(c), valid = try Data(contentsOf: file)
+        try Data("broken".utf8).write(to: file)
+        let model = CommentMutationModel(request: c.request, service: c.service, store: c.store, sessions: c.sessions, page: nil)
+        XCTAssertFalse(model.canOpenComposer)
+        await model.load()
+        XCTAssertEqual(model.preparation, .retry)
+        XCTAssertFalse(model.canOpenComposer)
+        await model.vote(id: "42", direction: .up)
+        await model.post()
+        let saved = await model.save(), replied = await model.prepareReply(commentID: "42")
+        XCTAssertFalse(saved)
+        XCTAssertFalse(replied)
+        XCTAssertEqual(try Data(contentsOf: file), Data("broken".utf8))
+        let requests = await c.wire.requests
+        XCTAssertTrue(requests.isEmpty)
+        try valid.write(to: file)
+        await model.load()
+        XCTAssertTrue(model.canEdit)
+        XCTAssertEqual(model.text, "saved")
+        model.text = "edits"
+        await model.load()
+        XCTAssertEqual(model.text, "edits")
+        await model.post()
+        XCTAssertTrue(model.unresolved)
+        let posts = await c.wire.requests.filter { $0.method == .post }
+        XCTAssertEqual(posts.count, 1)
+    }
+
+    func testFailedLocalResolutionRequiresAnotherReadAndDoesNotResend() async throws {
+        let c = try context([CommentReply(body: html()), CommentReply(body: "", error: -1001),
+                             CommentReply(body: "", error: -1001), CommentReply(body: html()),
+                             CommentReply(body: html())])
+        defer { try? FileManager.default.removeItem(at: c.root) }
+        let model = try await unresolvedModel(c)
+        await model.refreshForConfirmation()
+        XCTAssertFalse(model.checked)
+        await model.refreshForConfirmation()
+        XCTAssertTrue(model.canResolve)
+        let file = try storedFile(c), valid = try Data(contentsOf: file)
+        try Data("broken".utf8).write(to: file)
+        let failed = await model.resolve(success: true)
+        XCTAssertFalse(failed)
+        XCTAssertFalse(model.canResolve)
+        try valid.write(to: file)
+        let stale = await model.resolve(success: false)
+        XCTAssertFalse(stale)
+        await model.refreshForConfirmation()
+        let decision = await model.resolve(success: false)
+        XCTAssertTrue(decision)
+        XCTAssertEqual(model.text, "pending text")
+        let posts = await c.wire.requests.filter { $0.method == .post }
+        XCTAssertEqual(posts.count, 1)
+    }
+}

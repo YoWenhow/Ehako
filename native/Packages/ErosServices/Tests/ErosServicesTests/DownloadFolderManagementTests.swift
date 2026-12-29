@@ -12,7 +12,12 @@ private actor D09Sessions: SessionProvider {
     func hold() { held=true }
     func waiting() -> Bool { gate != nil }
     func release(scope:SessionScope? = nil) { if let scope { state=SessionState(scope:scope,authentication:.authenticated) }; held=false; gate?.resume(); gate=nil }
-    func current() async -> SessionState { if held { await withCheckedContinuation { gate=$0 } }; return state }
+    private(set) var reads = 0
+    func current() async -> SessionState {
+        reads += 1
+        if held { await withCheckedContinuation { gate = $0 } }
+        return state
+    }
 }
 @MainActor final class DownloadFolderManagementTests: XCTestCase {
     var directory:URL!
@@ -55,6 +60,33 @@ private actor D09Sessions: SessionProvider {
         await db.close(); db=try SQLiteDatabase(url:directory.appendingPathComponent("db"))
         let retained=try await db.listFolders(account:scope.storage.accountID); XCTAssertEqual(retained.map(\.id),[folders[1].id])
     }
+    func testSessionGuardCancelsBeforeAndAfterLookupWithoutWriting() async throws {
+        let sessions = D09Sessions(scope)
+        let model = DownloadFolderManagementModel(store: db, sessions: sessions, scope: scope)
+        let skipped = Task { await model.save(name: "skipped", folder: nil) }
+        skipped.cancel()
+        let first = await skipped.value
+        let before = await sessions.reads
+        XCTAssertFalse(first)
+        XCTAssertEqual(before, 0)
+        await sessions.hold()
+        let waiting = Task { await model.save(name: "waiting", folder: nil) }
+        while !(await sessions.waiting()) { await Task.yield() }
+        waiting.cancel()
+        await sessions.release()
+        let second = await waiting.value
+        let after = await sessions.reads
+        let rows = try await db.listFolders(account: scope.storage.accountID)
+        XCTAssertFalse(second)
+        XCTAssertEqual(after, 1)
+        XCTAssertNil(model.error)
+        XCTAssertTrue(rows.isEmpty)
+        let ok = await model.save(name: "ok", folder: nil)
+        let total = await sessions.reads
+        XCTAssertTrue(ok)
+        XCTAssertEqual(total, 3)
+    }
+
     func testBusyRejectsDuplicateAndScopeSwitchBeforeWriteRejectsAction() async throws {
         let sessions=D09Sessions(scope), model=DownloadFolderManagementModel(store:db,sessions:D09Sessions(scope),scope:scope)
         // A separately gated session source allows deterministic duplicate-button testing.

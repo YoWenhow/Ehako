@@ -267,6 +267,21 @@ public actor ImagePipeline {
         guard size > 0, size <= Self.maximumBytes else { return nil }
         return try Data(contentsOf: url, options: .mappedIfSafe)
     }
+    private func mediaRequest(for resolution: ImageResolutionRequest) async throws -> HTTPRequest {
+        let image: ResolvedImage
+        if let live = resolver as? LiveImagePageResolver {
+            let result = try await live.resolveForReader(resolution)
+            if let origin = result.origin { return try HTTPRequest(readerOrigin: origin, for: resolution) }
+            image = result.image
+        } else {
+            image = try await resolver.resolve(request: resolution)
+        }
+        guard image.scope == resolution.scope, image.page.reference == resolution.page.reference,
+              image.page.index == resolution.page.index else { throw AppError.parseMismatch }
+        // Never forward arbitrary resolver headers or credentials to media hosts.
+        return HTTPRequest(id: UUID(), scope: resolution.scope, url: image.url, method: .get, headers: ["Accept": "image/*"])
+    }
+
     private func fetch(key: Key, document: ReaderDocument, local: LocalReaderSelection?, bypassCache: Bool, ticket: UUID) async throws -> Data {
         try await sessions.check(key.scope)
         try checkTransfer(key, id: ticket)
@@ -307,12 +322,9 @@ public actor ImagePipeline {
         for attempt in 0...1 {
             try await sessions.checkNetwork(key.scope)
             try checkTransfer(key, id: ticket)
-            let image: ResolvedImage
-            do { image = try await resolver.resolve(request: ImageResolutionRequest(page: page, scope: key.scope, reason: reason)) }
+            let request: HTTPRequest
+            do { request = try await mediaRequest(for: ImageResolutionRequest(page: page, scope: key.scope, reason: reason)) }
             catch AppError.accessDenied { throw ReaderAccessFailure(.pageResolution) }
-            guard image.scope == key.scope, image.page.reference == key.reference, image.page.index == key.index else { throw AppError.parseMismatch }
-            // Never forward arbitrary resolver headers or credentials to media hosts.
-            let request = HTTPRequest(id: UUID(), scope: key.scope, url: image.url, method: .get, headers: ["Accept": "image/*"])
             await ReaderLog.record(.resolved, request: request.id, url: request.url, attempt: attempt)
             try await sessions.checkNetwork(key.scope)
             try checkTransfer(key, id: ticket)

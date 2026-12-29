@@ -449,10 +449,17 @@ public actor SQLiteDatabase {
         var seen = Set<GalleryID>()
         return try readFavorites(account: account, site: nil).filter { seen.insert($0.summary.reference.key.galleryID).inserted }
     }
-    private func readFavorites(account: AccountID, site: Site?) throws -> [LocalFavorite] {
+    public func hasAccountFavorite(galleryID: GalleryID, account: AccountID) throws -> Bool {
+        try !readFavorites(account: account, site: nil, galleryID: galleryID).isEmpty
+    }
+    private func readFavorites(account: AccountID, site: Site?, galleryID: GalleryID? = nil) throws -> [LocalFavorite] {
         try Task.checkCancellation()
-        let values: [SQLValue] = [.text(account.value.uuidString)] + (site.map { [.text($0.rawValue)] } ?? [])
-        let predicate = site == nil ? "favorite.account=?" : "favorite.account=? AND favorite.site=?"
+        var values: [SQLValue] = [.text(account.value.uuidString)] + (site.map { [.text($0.rawValue)] } ?? [])
+        var predicate = site == nil ? "favorite.account=?" : "favorite.account=? AND favorite.site=?"
+        if let galleryID {
+            predicate += " AND favorite.gid=?"
+            values.append(.integer(galleryID.value))
+        }
         let rows = try connection.rows("""
             SELECT favorite.payload, favorite.gid, gallery.payload, favorite.site
             FROM local_favorites AS favorite

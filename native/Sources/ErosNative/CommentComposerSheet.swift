@@ -25,11 +25,14 @@ struct CommentComposerSheet: View {
             Form {
                 if model.draft?.action == .post || !model.unresolved {
                     Section("评论正文") {
-                        TextEditor(text:$model.text).frame(minHeight:150).disabled(model.busy || model.unresolved)
+                        TextEditor(text:$model.text).frame(minHeight:150).disabled(!model.canEdit)
                         if model.text.utf8.count>65536 { Text("正文过长，请缩短后再发送。").foregroundStyle(.red) }
                     }
                 }
                 if !model.message.isEmpty { Section { Text(model.message).foregroundStyle(.secondary) } }
+                if model.preparation == .retry {
+                    Button("重试读取本地草稿") { Task { await model.load() } }
+                }
                 if model.unresolved && !model.busy {
                     if let action=model.draft?.action,case .vote(let id,let direction)=action {
                         Section("待确认的投票") {
@@ -42,7 +45,7 @@ struct CommentComposerSheet: View {
                         Button("刷新评论并核对") { Task { await model.refreshForConfirmation() } }.disabled(model.refreshing)
                         if model.refreshing { ProgressView() }
                         if let url = model.websiteURL { Link("在网站核对", destination: url).appAccentTint() }
-                        Button("我已核对操作结果") { confirmation = .resolve }.disabled(!model.checked || model.draft?.state != .unknown)
+                        Button("我已核对操作结果") { confirmation = .resolve }.disabled(!model.canResolve)
                     }
                     if model.checked, let page=model.page {
                         Section("网站当前返回的评论") {
@@ -56,7 +59,7 @@ struct CommentComposerSheet: View {
                         }
                     }
                 }
-                if model.busy { Section { ProgressView("正在等待网站响应…") } }
+                if model.busy { Section { ProgressView(model.resolving ? "正在保存核对结果…" : "正在处理…") } }
             }
             .scrollEdgeEffectStyle(.soft, for: .top)
             .navigationTitle(model.unresolved ? "核对操作" : "写评论").navigationBarTitleDisplayMode(.inline)
@@ -64,9 +67,10 @@ struct CommentComposerSheet: View {
                 ToolbarItem(placement:.cancellationAction) {
                     Button(model.busy ? "结束等待" : "取消") {
                         if model.busy { model.cancelWaiting() }
+                        else if model.preparation == .retry { dismiss() }
                         else if model.text.isEmpty && !model.unresolved { dismiss() }
                         else { confirmation = model.unresolved ? .closeUnresolved : .closeDraft }
-                    }
+                    }.disabled(model.resolving)
                 }
                 ToolbarItem(placement:.confirmationAction) { Button("发送") { Task { await model.post() } }.disabled(!model.canSend) }
             }
@@ -87,6 +91,7 @@ struct CommentComposerSheet: View {
             } message: { action in
                 if case .resolve = action { Text("只有确认未成功后，才可再次主动提交。") }
             }
+            .onDisappear { model.endConfirmation() }
             .onChange(of:model.text) { _,_ in model.scheduleSave() }
             .onChange(of:model.draft?.state) { _,state in if state == .confirmed, model.draft?.action == .post { dismiss() } }
         }.presentationDetents([.medium,.large])

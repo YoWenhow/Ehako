@@ -38,11 +38,8 @@ public struct DownloadResumeLoader: Sendable {
         try await SessionGuard(provider: sessions).check(scope)
         let download = try await coordinator.localSnapshot(id: id, scope: scope)
         guard download.job.totalPages.value > 0 else { throw AppError.notFound }
-        var candidates: [ReadingProgress] = []
-        for site in [Site.eh, .ex] {
-            if let progress = try await database.progress(galleryID: download.job.reference.key.galleryID, scope: StorageScope(accountID: scope.storage.accountID, site: site)) { candidates.append(progress) }
-        }
-        let saved = candidates.max { $0.updatedAt < $1.updatedAt }
+        let saved = try await database.accountProgress(galleryID: download.job.reference.key.galleryID,
+                                                       account: scope.storage.accountID)
         let index = try PageIndex(min(saved?.index.value ?? 0, download.job.totalPages.value - 1))
         let progress = try saved.map { ReadingProgress(scope: scope.storage, galleryID: $0.galleryID, index: index,
             fraction: $0.index == index ? $0.fraction : try UnitFraction(0), readingMode: $0.readingMode, updatedAt: $0.updatedAt) }

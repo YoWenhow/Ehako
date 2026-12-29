@@ -81,6 +81,219 @@ private actor D08Tick {
         return try DownloadLibraryItem(jobID:id,owner:scope.storage.accountID,folderID:nil,summary:summary,state:.queued,completedPages:NonnegativeCount(0),totalPages:NonnegativeCount(1),addedAt:DownloadLibraryTimestamp(Int64(n)),firstCompletedAt:nil,completionTimePolicy:.recordFirstObserved,completionTimeOrigin:.unknown,membershipRevision:DownloadLibraryRevision(1),metadataRevision:DownloadLibraryRevision(1),metadata:DownloadLibraryMetadata(artists:[artist],groups:[],state:.complete,sourceSite:.eh,fetchedAt:DownloadLibraryTimestamp(0)))
     }
     func snapshot(_ items:[DownloadLibraryItem],target:DownloadLibraryTarget = .all) -> DownloadLibraryViewSnapshot { .init(target:target,sort:DownloadSort(),folders:[],counts:[.all:items.count,.unfiled:items.count],items:items) }
+    private func changing(_ base: DownloadLibraryItem, progress: Int = 0, membership: Int64 = 1,
+                          artist: String? = nil) throws -> DownloadLibraryItem {
+        let metadata = try artist.map { try DownloadLibraryMetadata(artists: [$0], groups: [], state: .complete,
+            sourceSite: .eh, fetchedAt: DownloadLibraryTimestamp(1)) } ?? base.metadata
+        return try DownloadLibraryItem(jobID: base.jobID, owner: base.owner, folderID: base.folderID,
+            summary: base.summary, state: progress > 0 ? .completed : base.state, completedPages: NonnegativeCount(progress),
+            totalPages: base.totalPages, addedAt: base.addedAt, firstCompletedAt: nil, completionTimePolicy: base.completionTimePolicy,
+            completionTimeOrigin: .unknown, membershipRevision: DownloadLibraryRevision(membership),
+            metadataRevision: base.metadataRevision, metadata: metadata, sourceKind: base.sourceKind, variant: base.variant)
+    }
+
+    func testSearchUsesCurrentRowsWithoutRematchingProgressSortOrMenu() async throws {
+        let a = try item(1, artist: "river"), b = try item(2, artist: "river"), c = try item(3)
+        let reader = D08Reader(snapshot([a, b, c]))
+        let model = DownloadLibraryViewModel(repository: reader, controls: D08Controls(),
+            sessions: MutableSessionProvider(.init(scope: scope, authentication: .authenticated)), scope: scope)
+        await model.refresh()
+        let key = try TagTranslationKey(namespace: "artist", original: "river")
+        var lookups = 0
+        func query() -> DownloadListQuery { model.query("  artist:川  ", translations: .ready("v1")) }
+        let first = query()
+        await model.search(first) { keys in
+            lookups += 1
+            XCTAssertTrue(keys.contains(key))
+            return [key: "川"]
+        }
+        XCTAssertEqual(model.results(for: first).ids, [a.jobID, b.jobID])
+        let newA = try changing(a, progress: 1)
+        await reader.configure(snapshot([b, c, newA]))
+        await model.refresh()
+        XCTAssertEqual(query(), first)
+        for _ in 0..<5 {
+            await model.search(query()) { _ in XCTFail("Repeated lookup"); return [:] }
+            XCTAssertEqual(model.results(for: query()).items, [b, newA])
+            XCTAssertEqual(model.results(for: query()).status, .ready)
+        }
+        let other = model.query("river", translations: .ready("v1"))
+        await model.search(other) { _ in XCTFail("Names belong to the catalog, not the query"); return [:] }
+        XCTAssertEqual(model.results(for: other).ids, [a.jobID, b.jobID])
+        await reader.configure(snapshot([b, c, try changing(a, artist: "changed")]))
+        await model.refresh()
+        XCTAssertNotEqual(query(), first)
+        XCTAssertEqual(model.results(for: first).status, .loading)
+        await model.search(query()) { _ in lookups += 1; return [key: "川"] }
+        XCTAssertEqual(lookups, 2)
+        XCTAssertEqual(model.results(for: query()).ids, [b.jobID])
+        let updated = model.query("川", translations: .ready("v2"))
+        await model.search(updated) { _ in [:] }
+        XCTAssertTrue(model.results(for: updated).ids.isEmpty)
+    }
+
+    func testOnlyRequiredInputsBlockActionsAndMissingTranslationsKeepKnownRows() async throws {
+        let book = try item(20, artist: "river")
+        let model = DownloadLibraryViewModel(repository: D08Reader(snapshot([book])), controls: D08Controls(),
+            sessions: MutableSessionProvider(.init(scope: scope, authentication: .authenticated)), scope: scope)
+        await model.refresh()
+        let empty = model.query("", translations: .failed, reading: .failed)
+        XCTAssertEqual(model.results(for: empty).items, [book])
+        var filter = DownloadFilters()
+        filter.hasRecord = false
+        for (query, expected) in [
+            (model.query("", filters: filter), DownloadListResults.Status.loading),
+            (model.query("", filters: filter, reading: .failed), .readingFailed),
+            (model.query("", rules: .loading), .loading), (model.query("", rules: .failed), .rulesFailed),
+            (model.query("river", translations: .loading), .loading),
+            (model.query("river", translations: .failed), .translationFailed)
+        ] {
+            await model.search(query) { _ in XCTFail(); return [:] }
+            XCTAssertEqual(model.results(for: query).status, expected)
+            model.setSelection([book.jobID])
+            XCTAssertNil(model.confirmDeletion(in: query))
+        }
+        let unread = model.query("", filters: filter, translations: .loading, reading: .ready([]))
+        await model.search(unread) { _ in XCTFail(); return [:] }
+        XCTAssertEqual(model.results(for: unread).items, [book])
+        let read = model.query("", filters: filter, reading: .ready([book.summary.reference.key.galleryID]))
+        await model.search(read) { _ in XCTFail(); return [:] }
+        XCTAssertTrue(model.results(for: read).ready)
+        XCTAssertTrue(model.results(for: read).ids.isEmpty)
+        let plain = model.query("river", translations: .ready(nil))
+        await model.search(plain) { _ in XCTFail(); return [:] }
+        XCTAssertTrue(model.results(for: plain).ready)
+        let word = model.query("river", translations: .ready("v1"))
+        await model.search(word) { _ in throw AppError.storageFull }
+        XCTAssertEqual(model.results(for: word).items, [book])
+        XCTAssertEqual(model.results(for: word).status, .translationFailed)
+        await model.search(word, retry: true) { _ in [:] }
+        XCTAssertEqual(model.results(for: word).status, .ready)
+        let hidden = try LocalDisplayRule(account: scope.storage.accountID, kind: .category, value: "blocked")
+        let none = model.query("absent", rules: .ready([hidden]))
+        await model.search(none) { _ in [:] }
+        XCTAssertFalse(model.results(for: none).allHidden)
+    }
+
+    func testLateDownloadLookupCannotRestoreClearedChangedOrForeignResults() async throws {
+        for action in 0..<5 {
+            let a = try item(1, artist: "river"), b = try item(2)
+            let reader = D08Reader(snapshot([a, b]))
+            let model = DownloadLibraryViewModel(repository: reader, controls: D08Controls(),
+                sessions: MutableSessionProvider(.init(scope: scope, authentication: .authenticated)), scope: scope)
+            await model.refresh()
+            let old = model.query("river", translations: .ready("old"))
+            let gate = D08Tick()
+            let pending = Task {
+                await model.search(old) { _ in try? await gate.wait(); return [:] }
+            }
+            while !(await gate.waiting()) { await Task.yield() }
+            let current = model.query(action == 1 ? "" : "gallery")
+            switch action {
+            case 0, 1: await model.search(current) { _ in [:] }
+            case 2: pending.cancel()
+            case 3: model.setScope(try scope.advanced())
+            default:
+                await reader.configure(snapshot([b], target: .unfiled))
+                await model.selectTarget(.unfiled)
+            }
+            await gate.release()
+            await pending.value
+            XCTAssertFalse(model.results(for: old).ready)
+            if action < 2 { XCTAssertEqual(model.results(for: current).items, [a, b]) }
+            if action == 3 { XCTAssertTrue(model.items.isEmpty) }
+        }
+    }
+
+    func testDeleteNeedsExactlyTheConfirmedSelectionAndMembership() async throws {
+        let items = try (1...4).map { try item($0) }
+        for operation in 0...8 {
+            let reader = D08Reader(snapshot(items)), controls = D08Controls()
+            let sessions = MutableSessionProvider(SessionState(scope: scope, authentication: .authenticated))
+            let model = DownloadLibraryViewModel(repository: reader, controls: controls, sessions: sessions, scope: scope)
+            await model.refresh()
+            let chosen = Set(items.prefix(2).map(\.jobID))
+            model.setSelection(chosen)
+            let confirmation = try XCTUnwrap(model.confirmDeletion(in: model.query("")))
+            switch operation {
+            case 0: model.setSelection([items[1].jobID])
+            case 1: model.setSelection(Set(items.suffix(2).map(\.jobID)))
+            case 2:
+                await reader.configure(snapshot([try changing(items[0], membership: 2)] + items.dropFirst()))
+                await model.refresh()
+            case 3, 4: break
+            case 5: await sessions.update(.init(scope: try scope.advanced(), authentication: .authenticated))
+            case 7:
+                // The folder move is committed, but the next poll has not reached the view yet.
+                await reader.configure(snapshot([try changing(items[0], membership: 2)] + items.dropFirst()))
+            case 8: await reader.configure(failed: true)
+            default:
+                await reader.configure(snapshot((try [changing(items[0], progress: 1)] + items.dropFirst()).reversed()))
+                await model.refresh()
+            }
+            let failures = await model.deleteSelected(confirmation) {
+                operation == 4 ? nil : model.query(operation == 3 ? "other" : "")
+            }
+            let sent = await controls.calls
+            if operation == 6 {
+                XCTAssertEqual(failures, 0)
+                XCTAssertEqual(Set(sent), chosen)
+            } else {
+                XCTAssertNil(failures)
+                XCTAssertTrue(sent.isEmpty)
+            }
+        }
+    }
+
+    func testVisibleBatchSharesQueryAndStopsWhenScopeChanges() async throws {
+        let values = try (1...10).map { n -> DownloadLibraryItem in
+            let base = try item(n, artist: n <= 3 ? "river" : "other")
+            let summary = try GallerySummary(reference: base.summary.reference, title: "book \(n)",
+                category: n == 3 ? "hidden" : "other", pageCount: base.totalPages)
+            return try DownloadLibraryItem(jobID: base.jobID, owner: base.owner, folderID: nil, summary: summary,
+                state: base.state, completedPages: base.completedPages, totalPages: base.totalPages,
+                addedAt: base.addedAt, firstCompletedAt: nil, completionTimePolicy: base.completionTimePolicy,
+                completionTimeOrigin: .unknown, membershipRevision: base.membershipRevision,
+                metadataRevision: base.metadataRevision, metadata: base.metadata)
+        }
+        let rule = try LocalDisplayRule(account: scope.storage.accountID, kind: .category, value: "hidden")
+        for mode in 0...2 {
+            let reader = D08Reader(snapshot(values))
+            let controls = BatchStub(values.map { .init(id: $0.jobID, storage: scope.storage, generation: 1,
+                state: .queued, source: .pages, actions: [.pause]) })
+            let model = DownloadLibraryViewModel(repository: reader, controls: controls,
+                sessions: MutableSessionProvider(.init(scope: scope, authentication: .authenticated)), scope: scope)
+            await model.refresh()
+            let query = model.query("river", translations: .ready("v1"), rules: .ready([rule]))
+            var reads = 0
+            await model.search(query) { _ in reads += 1; return [:] }
+            let initial = model.results(for: query)
+            XCTAssertEqual(initial.items, Array(values.prefix(2)))
+            XCTAssertEqual(initial.ids.count, 2)
+            XCTAssertEqual(model.count(.pause, in: initial.items, selected: false), 2)
+            model.setSelection([values[0].jobID])
+            let search = model.searchTicket
+            await controls.configure(hold: mode == 2)
+            let batch = Task {
+                await model.runBatch(.pause, items: initial.items, selected: mode == 1) {
+                    model.results(for: query).ready
+                }
+            }
+            if mode == 2 {
+                while await controls.calls.isEmpty { await Task.yield() }
+                let narrowed = model.query("book 3", rules: .ready([rule]))
+                await model.search(narrowed) { _ in XCTFail(); return [:] }
+                XCTAssertTrue(model.results(for: narrowed).allHidden)
+                await controls.unblock()
+            }
+            await batch.value
+            let sent = await controls.calls
+            XCTAssertEqual(sent, values.prefix(mode == 0 ? 2 : 1).map(\.jobID))
+            XCTAssertEqual(reads, 1)
+            if mode != 2 { XCTAssertEqual(model.searchTicket, search) }
+        }
+    }
+
     func testReadingFiltersRespectIdentityAndMissingRecords() throws {
         let base = try item(4, artist: "river")
         let copy = try DownloadLibraryItem(jobID: UUID(), owner: base.owner, folderID: nil, summary: base.summary,
@@ -117,14 +330,16 @@ private actor D08Tick {
         XCTAssertEqual(DownloadBatchCandidate.pageActions(state: .authenticationRequired, failures: [], session: nil), [.cancel])
     }
 
-    func testBatchUnionExactTargetsAndSelection() async throws {
+    private func mixedBatch() throws -> ([DownloadLibraryItem], [DownloadBatchCandidate]) {
         let states: [(DownloadJobState, DownloadSourceKind, Set<DownloadBatchAction>)] = [
             (.downloading,.pages,[.pause,.cancel]), (.paused,.pages,[.resume,.cancel]),
             (.downloading,.archive,[.pause]), (.paused,.archive,[.resume]), (.completed,.pages,[]),
             (.cancelled,.pages,[.resume]), (.authenticationRequired,.pages,[.cancel]), (.completed,.archive,[])]
         let items = try states.enumerated().map { index, row in
             let base = try item(index + 1)
-            return try DownloadLibraryItem(jobID: base.jobID, owner: base.owner, folderID: nil, summary: base.summary,
+            let summary = try GallerySummary(reference: base.summary.reference, title: index < 6 ? "orchard" : "elsewhere",
+                category: index == 3 ? "hidden" : "other", pageCount: base.totalPages)
+            return try DownloadLibraryItem(jobID: base.jobID, owner: base.owner, folderID: nil, summary: summary,
                 state: row.0, completedPages: NonnegativeCount(row.0 == .completed ? 1 : 0), totalPages: base.totalPages,
                 addedAt: nil, firstCompletedAt: nil, completionTimePolicy: .recordFirstObserved, completionTimeOrigin: .unknown,
                 membershipRevision: base.membershipRevision, metadataRevision: base.metadataRevision, metadata: base.metadata,
@@ -133,6 +348,39 @@ private actor D08Tick {
         let candidates = zip(items,states).map { item, row in
             DownloadBatchCandidate(id: item.jobID, storage: scope.storage, generation: 1, state: row.0, source: row.1, actions: row.2)
         }
+        return (items, candidates)
+    }
+
+    func testSearchAndRulesConstrainMixedBatchTargets() async throws {
+        let (items, candidates) = try mixedBatch()
+        let hidden = try LocalDisplayRule(account: scope.storage.accountID, kind: .category, value: "hidden")
+        // Before hiding D, Resume All allows B and D. An explicit selection also allows F.
+        let cases: [(DownloadBatchAction, Bool, [LocalDisplayRule], [Int])] = [
+            (.resume, false, [], [1, 3]), (.resume, true, [], [1, 3, 5]),
+            (.pause, true, [], [0, 2]), (.cancel, true, [], [0, 1]),
+            (.resume, false, [hidden], [1])
+        ]
+        for (action, selected, rules, expected) in cases {
+            let controls = BatchStub(candidates)
+            let model = DownloadLibraryViewModel(repository: D08Reader(snapshot(items)), controls: controls,
+                sessions: MutableSessionProvider(.init(scope: scope, authentication: .authenticated)), scope: scope)
+            await model.refresh()
+            let query = model.query("orchard", rules: .ready(rules))
+            await model.search(query) { _ in XCTFail("No translation dataset"); return [:] }
+            let results = model.results(for: query)
+            XCTAssertTrue(results.ready)
+            XCTAssertEqual(results.ids.count, rules.isEmpty ? 6 : 5)
+            if selected { model.setSelection(results.ids) }
+            XCTAssertEqual(model.count(action, in: results.items, selected: selected), expected.count)
+            await model.runBatch(action, items: results.items, selected: selected) { model.results(for: query).ready }
+            let calls = await controls.calls
+            XCTAssertEqual(Set(calls), Set(expected.map { items[$0].jobID }))
+            XCTAssertEqual(calls.count, expected.count)
+        }
+    }
+
+    func testBatchUnionExactTargetsAndSelection() async throws {
+        let (items, candidates) = try mixedBatch()
         let sets = [[4,7],[3,4],[2,7],[6,4],[2,3],[1,4],[0,2,4],[2,1],[0,1,2,3,4,5]]
         for (mask, indices) in sets.enumerated() {
             for action in DownloadBatchAction.allCases {
@@ -144,7 +392,7 @@ private actor D08Tick {
                 let ids = Set(indices.map { items[$0].jobID })
                 model.setSelection(ids)
                 let visible = Array(items.reversed()) + [items[0]]
-                let expected = Set(indices.filter { states[$0].2.contains(action) }.map { items[$0].jobID })
+                let expected = Set(indices.filter { candidates[$0].actions.contains(action) }.map { items[$0].jobID })
                 if mask < 8 {
                     let flag = action == .resume ? 1 : action == .pause ? 2 : 4
                     XCTAssertEqual(!expected.isEmpty, [0, 1, 2, 4, 3, 5, 6, 7][mask] & flag != 0)
@@ -221,21 +469,36 @@ private actor D08Tick {
         let model = DownloadLibraryViewModel(repository: DownloadLibraryRepository(database: database, sessions: sessions),
                                              controls: D08Controls(), sessions: sessions, scope: scope)
         await model.refresh()
-        XCTAssertEqual(model.items(matchingTitle: "").count, 2)
-        XCTAssertEqual(model.items(matchingTitle: "saved archive").map(\.jobID), [ids[0]])
-        XCTAssertEqual(model.items(matchingTitle: "逐頁").map(\.jobID), [ids[1]])
-        XCTAssertTrue(model.items(matchingTitle: "アーカイブ").isEmpty)
+        func matches(_ word: String) async -> [DownloadLibraryItem] {
+            let query = model.query(word)
+            await model.search(query) { _ in [:] }
+            let result = model.results(for: query)
+            XCTAssertTrue(result.ready)
+            return result.items
+        }
+        let all = await matches("")
+        let saved = await matches("saved archive")
+        let pages = await matches("逐頁")
+        let missing = await matches("アーカイブ")
+        XCTAssertEqual(all.count, 2)
+        XCTAssertEqual(saved.map(\.jobID), [ids[0]])
+        XCTAssertEqual(pages.map(\.jobID), [ids[1]])
+        XCTAssertTrue(missing.isEmpty)
 
         try await database.fillGallerySourceTitles(GallerySourceTitles(gn: "Canonical original", gj: "アーカイブ見本"),
                                                    reference: archiveReference, scope: archiveScope)
         await model.refresh()
-        XCTAssertEqual(model.items(matchingTitle: "アーカイブ").map(\.jobID), [ids[0]])
-        XCTAssertEqual(model.items(matchingTitle: "ORIGINAL").count, 2)
+        let filled = await matches("アーカイブ")
+        let originals = await matches("ORIGINAL")
+        XCTAssertEqual(filled.map(\.jobID), [ids[0]])
+        XCTAssertEqual(originals.count, 2)
 
         await model.selectTarget(.unfiled)
-        XCTAssertTrue(model.items(matchingTitle: "アーカイブ").isEmpty)
+        let unfiled = await matches("アーカイブ")
+        XCTAssertTrue(unfiled.isEmpty)
         await model.selectTarget(.folder(folder.id))
-        XCTAssertEqual(model.items(matchingTitle: "アーカイブ").map(\.sourceKind), [.archive])
+        let inFolder = await matches("アーカイブ")
+        XCTAssertEqual(inFolder.map(\.sourceKind), [.archive])
         await database.close()
     }
 
@@ -361,13 +624,14 @@ private actor D08Tick {
         await controls.fail(failed.jobID)
         await controls.configureHeld()
 
-        let batch = Task { await model.deleteSelected([failed.jobID, deleted.jobID, UUID()]) }
+        let confirmation = try XCTUnwrap(model.confirmDeletion(in: model.query("")))
+        let batch = Task { await model.deleteSelected(confirmation) { model.query("") } }
         while !(await controls.waiting()) { await Task.yield() }
         XCTAssertEqual(model.busyIDs, [failed.jobID, deleted.jobID])
         await model.operate(.pause, id: deleted.jobID)
         await model.refresh()
         let loadsDuringDelete = await reader.count()
-        XCTAssertEqual(loadsDuringDelete, 1)
+        XCTAssertEqual(loadsDuringDelete, 2) // Initial load and preflight, no polling during deletion.
 
         await reader.configure(snapshot([failed, untouched]))
         await controls.release()
@@ -376,7 +640,7 @@ private actor D08Tick {
         let loads = await reader.count()
         XCTAssertEqual(remaining, 1)
         XCTAssertEqual(calls, [failed.jobID, deleted.jobID])
-        XCTAssertEqual(loads, 2)
+        XCTAssertEqual(loads, 3)
         XCTAssertEqual(model.items, [failed, untouched])
         XCTAssertEqual(model.selection, [failed.jobID])
         XCTAssertTrue(model.busyIDs.isEmpty)
@@ -390,7 +654,9 @@ private actor D08Tick {
         let model = DownloadLibraryViewModel(repository: reader, controls: controls, sessions: sessions, scope: scope)
         await model.refresh()
         await controls.configureHeld()
-        let batch = Task { await model.deleteSelected([first.jobID, second.jobID]) }
+        model.setSelection([first.jobID, second.jobID])
+        let confirmation = try XCTUnwrap(model.confirmDeletion(in: model.query("")))
+        let batch = Task { await model.deleteSelected(confirmation) { model.query("") } }
         while !(await controls.waiting()) { await Task.yield() }
         let next = SessionScope(storage: scope.storage, generation: scope.generation + 1)
         await sessions.update(SessionState(scope: next, authentication: .authenticated))
@@ -485,6 +751,26 @@ private actor D08Tick {
         _ = try await db.insertDownloadWithLibrary(summary:summary,snapshot:snapshot,metadata:DownloadLibraryMetadata.from(detail:GalleryDetail(summary:summary,tags:[.init(namespace:"artist",tags:["A"])]),fetchedAt:DownloadLibraryTimestamp(1)))
         return id
     }
+    func testDeletionChecksCommittedFolderMoveBeforeNextPoll() async throws {
+        let id = try await seed(), controls = D08Controls()
+        let account = scope.storage.accountID
+        let folder = try await db.createFolder(name: DownloadFolderName("folder"), account: account)
+        let model = DownloadLibraryViewModel(repository: DownloadLibraryRepository(database: db, sessions: sessions),
+                                             controls: controls, sessions: sessions, scope: scope)
+        await model.refresh()
+        let query = model.query("title")
+        await model.search(query) { _ in [:] }
+        model.setSelection([id])
+        let request = try XCTUnwrap(model.confirmDeletion(in: query))
+        try await db.moveItems(expectedMembershipRevisions: [id: DownloadLibraryRevision(1)],
+                               destinationFolderID: folder.id, account: account)
+        let result = await model.deleteSelected(request) { model.query("title") }
+        let calls = await controls.count()
+        XCTAssertNil(result)
+        XCTAssertEqual(calls, 0)
+        XCTAssertEqual(model.items.first?.folderID, folder.id)
+    }
+
     func testFolderOverviewCountsMembershipWithoutReadingTaskPayloads() async throws {
         let id=try await seed(), reader=DownloadFolderOverviewReader(database:db,sessions:sessions)
         let folder=try await db.createFolder(name:DownloadFolderName("folder"),account:scope.storage.accountID)

@@ -80,7 +80,7 @@ struct ForumVerificationView: View {
                 let snapshot = try await manager.snapshot()
                 try Task.checkCancellation()
                 if snapshot.state.scope == request.scope, snapshot.activeProfile == profile {
-                    ForumAvatarThumbnail.save(thumbnail, profile: profile)
+                    await ForumAvatarCache.shared.save(thumbnail, profile: profile)
                 }
             }
             await browser.close()
@@ -111,40 +111,4 @@ private struct ForumVerificationWebView: UIViewRepresentable {
         return webView
     }
     func updateUIView(_ view: WKWebView, context: Context) {}
-}
-
-@MainActor enum ForumAvatarThumbnail {
-    private struct Entry: Codable {
-        let source: URL
-        let png: Data
-    }
-    private static let maximumBytes = 64 * 1024
-
-    private static func file(for profile: ProfileID) -> URL {
-        StorageLayout.production.applicationSupport.appendingPathComponent("ForumAvatars", isDirectory: true)
-            .appendingPathComponent(profile.value.uuidString + ".plist")
-    }
-
-    static func image(for profile: ProfileRecord) -> UIImage? {
-        let location = file(for: profile.id)
-        guard let source = profile.avatarURL,
-              let info = try? location.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]),
-              info.isRegularFile == true, let bytes = info.fileSize, bytes <= maximumBytes + 1024,
-              let data = try? Data(contentsOf: location),
-              let entry = try? PropertyListDecoder().decode(Entry.self, from: data),
-              entry.source == source, entry.png.count <= maximumBytes else { return nil }
-        return UIImage(data: entry.png)
-    }
-
-    static func save(_ png: Data, profile: ProfileRecord) {
-        guard let source = profile.avatarURL, png.count <= maximumBytes, UIImage(data: png) != nil,
-              let data = try? PropertyListEncoder().encode(Entry(source: source, png: png)) else { return }
-        let location = file(for: profile.id)
-        do {
-            try FileManager.default.createDirectory(at: location.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try data.write(to: location, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
-        } catch {
-            // The saved avatar URL can still be used when the thumbnail is unavailable.
-        }
-    }
 }

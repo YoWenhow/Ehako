@@ -32,17 +32,41 @@ private actor HistoryReadGate: SessionProvider {
     private var state: SessionState
     private var calls = 0
     private var held: CheckedContinuation<Void, Never>?
-    init(_ scope: SessionScope) { state = SessionState(scope: scope, authentication: .authenticated) }
+    private let holdAt: Int
+    init(_ scope: SessionScope, holdAt: Int = 2) {
+        state = SessionState(scope: scope, authentication: .authenticated)
+        self.holdAt = holdAt
+    }
     var waiting: Bool { held != nil }
     func current() async throws -> SessionState {
         calls += 1
-        if calls == 2 { await withCheckedContinuation { held = $0 } }
+        if calls == holdAt { await withCheckedContinuation { held = $0 } }
         return state
     }
     func release(as newScope: SessionScope? = nil) {
         if let newScope { state = SessionState(scope: newScope, authentication: .authenticated) }
         held?.resume()
         held = nil
+    }
+}
+
+private actor HistorySearchGate: SessionProvider {
+    private var state: SessionState
+    private var fail = false
+    private var suspendNext = false
+    private var held: CheckedContinuation<Void, Never>?
+    init(_ scope: SessionScope) { state = .init(scope: scope, authentication: .authenticated) }
+    var waiting: Bool { held != nil }
+    func changeScope(_ scope: SessionScope) { state = .init(scope: scope, authentication: .authenticated) }
+    func failOnce(hold: Bool) { fail = true; suspendNext = hold }
+    func release() { held?.resume(); held = nil }
+    func current() async throws -> SessionState {
+        if fail {
+            fail = false
+            if suspendNext { await withCheckedContinuation { held = $0 } }
+            throw AppError.storageFull
+        }
+        return state
     }
 }
 
@@ -59,6 +83,86 @@ private actor HistoryReadGate: SessionProvider {
             guard ContinuousClock.now < deadline else { throw AppError.notFound }
             try await Task.sleep(for: .milliseconds(5))
         }
+    }
+
+    func testUnchangedSearchSurvivesResubscriptionReorderingAndRetainsLastPage() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let db = try SQLiteDatabase(url: root.appendingPathComponent("history.sqlite"))
+        let scope = SessionScope(storage: StorageScope(accountID: AccountID(UUID()), site: .eh), generation: 1)
+        let provider = MutableSessionProvider(SessionState(scope: scope, authentication: .authenticated))
+        let model = HistoryViewModel(database: db, sessions: provider, scope: scope)
+        for i in 1...24 { try await seed(db, scope: scope.storage, id: Int64(i), time: Double(i)) }
+        await model.load()
+        await model.search("history")
+        XCTAssertEqual(model.results.count, 24)
+        let version = model.searchRevision
+        for _ in 0..<3 {
+            let before = model.metadataPass
+            let task = Task { await model.observeProgress() }
+            try await waitForHistory { model.metadataPass != before && !model.loading }
+            XCTAssertNil(model.error)
+            task.cancel()
+            await task.value
+            XCTAssertEqual(model.searchRevision, version)
+            XCTAssertTrue(model.searchComplete("history"))
+            XCTAssertEqual(model.results.count, 24)
+        }
+        try await seed(db, scope: scope.storage, id: 1, time: 50, index: 8)
+        await model.load()
+        XCTAssertEqual(model.searchRevision, version)
+        XCTAssertEqual(model.results.first?.id.value, 1)
+        XCTAssertEqual(model.results.first?.progress.index.value, 8)
+        await model.remove(try GalleryID(1))
+        XCTAssertFalse(model.results.contains { $0.id.value == 1 })
+        await model.search("history")
+        XCTAssertEqual(model.results.count, 23)
+        await model.clear()
+        XCTAssertTrue(model.items.isEmpty && model.results.isEmpty)
+        await db.close()
+    }
+
+    func testSearchFailureRetryAndLateErrorCannotReportEmptyOrEraseNewResults() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let db = try SQLiteDatabase(url: root.appendingPathComponent("history.sqlite"))
+        let scope = SessionScope(storage: StorageScope(accountID: AccountID(UUID()), site: .ex), generation: 1)
+        let provider = HistorySearchGate(scope)
+        try await seed(db, scope: scope.storage)
+        let model = HistoryViewModel(database: db, sessions: provider, scope: scope)
+        await model.load()
+        await provider.failOnce(hold: false)
+        await model.search("synthetic")
+        XCTAssertEqual(model.searchFailure, .storageFull)
+        XCTAssertFalse(model.searchComplete("synthetic"))
+        XCTAssertEqual(model.items.count, 1)
+        await model.search("synthetic")
+        XCTAssertNil(model.searchFailure)
+        XCTAssertEqual(model.results.count, 1)
+        await provider.failOnce(hold: true)
+        let late = Task { await model.search("absent") }
+        try await waitForHistory { await provider.waiting }
+        XCTAssertFalse(model.searchComplete("absent"))
+        await model.search("history")
+        await provider.release()
+        await late.value
+        XCTAssertTrue(model.searchComplete("history"))
+        XCTAssertNil(model.searchFailure)
+        XCTAssertEqual(model.results.count, 1)
+        let delayed = Task { await model.search("absent", delay: .seconds(10)) }
+        try await waitForHistory { model.searching }
+        XCTAssertFalse(model.searchComplete("absent"))
+        delayed.cancel()
+        await model.search("")
+        await delayed.value
+        XCTAssertEqual(model.results.count, 1)
+        await provider.changeScope(try scope.advanced())
+        await model.search("history")
+        XCTAssertEqual(model.error, .staleSession)
+        XCTAssertTrue(model.results.isEmpty && model.items.isEmpty)
+        await db.close()
     }
 
     func testHistoryResubscriptionReadsLatestAcrossSitesAndIgnoresOtherAccounts() async throws {
@@ -86,6 +190,33 @@ private actor HistoryReadGate: SessionProvider {
         await watch.value
         XCTAssertEqual(model.metadataPass, pass)
         XCTAssertNil(model.error)
+    }
+
+    func testHistoryResubscriptionDuringRemovalSeesLaterProgress() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let db = try SQLiteDatabase(url: root.appendingPathComponent("history.sqlite"))
+        let scope = SessionScope(storage: StorageScope(accountID: AccountID(UUID()), site: .eh), generation: 1)
+        try await seed(db, scope: scope.storage)
+        try await seed(db, scope: scope.storage, id: 43, index: 1)
+        // Delay the final session check after the removal has read the remaining history.
+        let gate = HistoryReadGate(scope, holdAt: 4)
+        let model = HistoryViewModel(database: db, sessions: gate, scope: scope)
+        let removed = try GalleryID(42)
+        let removal = Task { await model.remove(removed) }
+        try await waitForHistory { await gate.waiting }
+        try await seed(db, scope: scope.storage, id: 43, time: 200, index: 7)
+        let watch = Task { await model.observeProgress() }
+        defer { watch.cancel() }
+        do {
+            try await waitForHistory { model.items.first?.progress.index.value == 7 }
+        } catch { XCTFail("The new subscription missed the committed final page") }
+        await gate.release()
+        await removal.value
+        XCTAssertEqual(model.items.map(\.progress.index.value), [7])
+        XCTAssertFalse(model.changing)
+        await db.close()
     }
 
     func testFinalSaveDuringHistoryReadIsObservedWithoutReopening() async throws {

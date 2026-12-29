@@ -15,10 +15,12 @@ import ErosServices
         let sessions = MutableSessionProvider(SessionState(scope: scope, authentication: .authenticated))
         let state = ReadingListState(), id = try GalleryID(1)
         #expect(state.hasRecord(id, scope: scope) == nil)
+        #expect(state.filterInput([id], scope: scope) == .loading)
         try await db.seedHistoryBatch(1, account: account)
         let task = Task { await state.observe([id], scope: scope, database: db, sessions: sessions) }
         defer { task.cancel() }
         for _ in 0..<100 where state.hasRecord(id, scope: scope) != true { try await Task.sleep(for: .milliseconds(5)) }
+        #expect(state.filterInput([id], scope: scope) == .ready([id]))
         #expect(state.page(id, scope: scope, total: 10) == 1)
         #expect(state.page(id, scope: scope, total: nil) == nil)
         #expect(state.page(id, scope: scope, total: 0) == nil)
@@ -26,6 +28,7 @@ import ErosServices
         try await db.removeAccountProgress(galleryID: id, account: account)
         for _ in 0..<100 where state.hasRecord(id, scope: scope) != false { try await Task.sleep(for: .milliseconds(5)) }
         #expect(state.hasRecord(id, scope: scope) == false)
+        #expect(state.filterInput([id], scope: scope) == .ready([]))
         await db.close()
     }
 

@@ -159,10 +159,9 @@ struct StorageSettingsView: View {
         do {
             try await checkScope()
             try await pipeline?.clearCache(scope: scope)
-            try await previews.diskCache?.clear(scope: scope)
             await previews.clearCache()
-            PreviewBitmaps.shared.memory.clear()
-            await PreviewRasterDecoder.shared.clear()
+            await PreviewBitmaps.shared.clearPreviews()
+            try await previews.diskCache?.clear(scope: scope)
             try await checkScope()
             await AppLog.shared.record(.imageCacheCleared)
             await refreshImageSpace()

@@ -5,6 +5,13 @@ import ErosSession
 import ErosNetworking
 import ErosServices
 
+extension ForumAvatarCache {
+    @MainActor static let shared = ForumAvatarCache(applicationSupport: StorageLayout.production.applicationSupport) { bytes in
+        guard let source = CGImageSourceCreateWithData(bytes as CFData, nil) else { return false }
+        return CGImageSourceCreateImageAtIndex(source, 0, nil) != nil
+    }
+}
+
 @MainActor private final class NativeProfileEffects:ProfileSwitchEffects {
     private weak var online:OnlineLibraryModel?
     init(online:OnlineLibraryModel){self.online=online}
@@ -69,7 +76,6 @@ import ErosServices
 
     private var automaticRead: Task<Void, Never>?
     private var failedAvatar: (SessionScope, URL)?
-    private var avatarFlight: (id: UUID, scope: SessionScope, url: URL, task: Task<HTTPResponse?, Never>)?
 
     func loadForumProfileIfNeeded() async {
         guard !profileLoading, let scope = forumProfileScope, let profile = snapshot?.activeProfile else { return }
@@ -101,49 +107,53 @@ import ErosServices
     }
 
     func cachedAvatar(for profile: ProfileRecord, scope: SessionScope) async -> UIImage? {
-        if let cached = ForumAvatarThumbnail.image(for: profile) { return cached }
-        guard let url = profile.avatarURL, forumProfileScope == scope, profile.id == snapshot?.activeProfile?.id,
-              !Task.isCancelled, !(failedAvatar?.0 == scope && failedAvatar?.1 == url) else { return nil }
-        if avatarFlight?.scope != scope || avatarFlight?.url != url {
-            avatarFlight?.task.cancel()
-            let id = UUID()
-            let task = Task<HTTPResponse?, Never> {
-                let request = HTTPRequest(id: id, scope: scope, url: url, method: .get,
-                    headers: ["Accept": "image/*", "Referer": "https://forums.e-hentai.org/"])
-                let transport = BoundedImageTransport(policy: NetworkPolicy(allowForumAvatarRead: true), maximumBytes: 2_000_000)
-                return try? await transport.send(request: request)
-            }
-            avatarFlight = (id, scope, url, task)
+        guard let url = profile.avatarURL, await currentAvatar(profile, scope: scope) else { return nil }
+        let bytes = await ForumAvatarCache.shared.thumbnail(for: profile, scope: scope) { [weak self] source in
+            await self?.fetchAvatar(source, profile: profile, scope: scope)
         }
-        guard let flight = avatarFlight else { return nil }
-        let response = await flight.task.value
-        guard !Task.isCancelled, let response, response.finalURL == url, response.scope == scope,
-              let live = try? await manager.snapshot(), live.state.scope == scope, live.activeProfile == profile,
-              forumProfileScope == scope, !Task.isCancelled else {
-            if avatarFlight?.id == flight.id { avatarFlight = nil }
-            return nil
+        guard !Task.isCancelled else { return nil }
+        if let bytes, await currentAvatar(profile, scope: scope) { return UIImage(data: bytes) }
+        // A 404 may have refreshed the profile. Never store a new image under the old URL.
+        if failedAvatar?.0 == scope, failedAvatar?.1 == url,
+           let current = try? await manager.snapshot(), current.state.scope == scope,
+           let fresh = current.activeProfile, fresh.id == profile.id, fresh.avatarURL != url, !Task.isCancelled {
+            return await cachedAvatar(for: fresh, scope: scope)
         }
-        if avatarFlight?.id == flight.id { avatarFlight = nil }
+        return nil
+    }
+
+    private func currentAvatar(_ profile: ProfileRecord, scope: SessionScope) async -> Bool {
+        guard !Task.isCancelled, let live = try? await manager.snapshot(), !Task.isCancelled else { return false }
+        return live.state.scope == scope && live.activeProfile?.id == profile.id && live.activeProfile?.avatarURL == profile.avatarURL
+    }
+
+    private func fetchAvatar(_ url: URL, profile: ProfileRecord, scope: SessionScope) async -> Data? {
+        guard await currentAvatar(profile, scope: scope), forumProfileScope == scope,
+              !(failedAvatar?.0 == scope && failedAvatar?.1 == url) else { return nil }
+        let request = HTTPRequest(id: UUID(), scope: scope, url: url, method: .get,
+            headers: ["Accept": "image/*", "Referer": "https://forums.e-hentai.org/"])
+        let transport = BoundedImageTransport(policy: NetworkPolicy(allowForumAvatarRead: true), maximumBytes: 2_000_000)
+        guard let response = try? await transport.send(request: request), response.finalURL == url,
+              response.scope == scope, await currentAvatar(profile, scope: scope), forumProfileScope == scope else { return nil }
         if response.status == 404 {
             guard failedAvatar?.0 != scope else { return nil }
             failedAvatar = (scope, url)
-            do {
-                try await manager.refreshForumProfile(profileID: profile.id)
-                let current = try await manager.snapshot()
-                guard current.state.scope == scope, let fresh = current.activeProfile, fresh.id == profile.id,
-                      fresh.avatarURL != url, !Task.isCancelled else { return nil }
-                return await cachedAvatar(for: fresh, scope: scope)
-            } catch { return nil }
+            try? await manager.refreshForumProfile(profileID: profile.id)
+            return nil
         }
         guard response.status == 200,
               ResponseClassifier.header("content-type", in: response)?.lowercased().hasPrefix("image/") == true,
-              let source = CGImageSourceCreateWithData(response.body as CFData, nil),
+              let png = await Self.thumbnail(response.body), await currentAvatar(profile, scope: scope),
+              forumProfileScope == scope else { return nil }
+        return png
+    }
+
+    @concurrent nonisolated private static func thumbnail(_ bytes: Data) async -> Data? {
+        guard let source = CGImageSourceCreateWithData(bytes as CFData, nil),
               let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, [
                 kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceThumbnailMaxPixelSize: 112,
                 kCGImageSourceCreateThumbnailWithTransform: true] as CFDictionary) else { return nil }
-        let image = UIImage(cgImage: cg)
-        if let png = image.pngData() { ForumAvatarThumbnail.save(png, profile: profile) }
-        return image
+        return UIImage(cgImage: cg).pngData()
     }
 
     func clearForumProfileError(for scope: SessionScope) {
@@ -188,8 +198,6 @@ import ErosServices
     private func activate(_ target: ProfileSwitchTarget) async throws {
         guard !busy, online?.preparing != true else { throw ProfileError.busy }
         automaticRead?.cancel()
-        avatarFlight?.task.cancel()
-        avatarFlight = nil
         busy = true
         message = nil
         online?.profileSwitching = true
@@ -198,6 +206,7 @@ import ErosServices
             busy = false
             PrivacyController.shared.setProfileTransitioning(false)
         }
+        await ForumAvatarCache.shared.cancel()
         // The app owns the transaction once the login sheet has produced a verified candidate.
         let task = Task { try await switcher.activate(target) }
         do {

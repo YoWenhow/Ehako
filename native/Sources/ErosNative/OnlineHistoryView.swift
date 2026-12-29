@@ -29,11 +29,20 @@ struct OnlineHistoryView: View {
             scope: scope, repository: services.galleries, metadataNetworkAvailable: nil))
     }
     @ObservedObject private var rules = LocalRulesCatalog.shared
+    @State private var ruleFilter = GalleryRuleFilter<HistoryEntry> { $0.summary }
     var body: some View {
         let observeHistory = tabActive && phase == .active && !readerPresented && !privacy.locked
         // Restore the full list in the same update that hands the saved anchor back to the viewport.
-        let searching = !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        let visibleItems = (searching ? history.results : history.items).filter { !rules.decision($0.summary, account: history.scope.storage.accountID).hidden }
+        let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let searching = !term.isEmpty
+        let account = history.scope.storage.accountID
+        let activeRules = rules.snapshots[account]
+        let results = history.results(for: term)
+        let projection = ruleFilter.apply(activeRules == nil ? [] : results, rules: activeRules ?? [], account: account)
+        let visibleItems = projection.visible
+        let waiting = !history.hasLoaded || !history.searchComplete(term) || activeRules == nil
+        let failed = history.error != nil || history.searchFailure != nil || rules.errors[account] != nil
+        let empty = visibleItems.isEmpty && !waiting && !failed && !history.loading && !history.changing
         let rowStatuses = galleryDownloads.rowStatuses(scope: history.scope)
         GalleryCollectionList(source: history.scope, searching: searching) { presentation, viewport in
             LocalRuleListHeader(account: history.scope.storage.accountID)
@@ -49,6 +58,10 @@ struct OnlineHistoryView: View {
                         Text("重试").appAccentForeground()
                     }
                 }
+            }
+            if history.searchFailure != nil, history.error == nil {
+                Text("历史搜索失败，阅读记录已保留。").foregroundStyle(.secondary).background(NativeMainScrollAnchor())
+                Button("重试搜索") { Task { await history.search(term) } }
             }
             if case let .mosaic(style, columns) = presentation, !visibleItems.isEmpty {
                 GalleryMosaicLayout(style: style, columns: columns) {
@@ -135,22 +148,22 @@ struct OnlineHistoryView: View {
         }
         .listStyle(.plain).scrollContentBackground(.hidden).background(Color(uiColor: .systemGroupedBackground))
         .overlay {
-            if visibleItems.isEmpty && !history.loading && !history.changing && !history.searching && history.error == nil {
-                Text(history.items.isEmpty ? "还没有阅读记录" : "没有匹配的阅读记录").foregroundStyle(.secondary)
+            if waiting && !failed && !history.loading && visibleItems.isEmpty {
+                ProgressView().allowsHitTesting(false)
+            } else if empty {
+                Text(!results.isEmpty ? "阅读记录已全部被本地规则隐藏" : (history.items.isEmpty ? "还没有阅读记录" : "没有匹配的阅读记录"))
+                    .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .allowsHitTesting(false)
             }
         }
         .observeGalleryDownloads(galleryDownloads, repository: downloadLibrary, scope: history.scope,
-            galleryIDs: Set(visibleItems.map { $0.summary.reference.key.galleryID }))
+            galleryIDs: projection.galleryIDs)
         .task(id: history.scope.storage.accountID) { await rules.load(history.scope.storage.accountID) }
         .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .automatic), prompt: "标题、作者或标签")
-        .task(id: Search(text: query, revision: history.dataRevision)) {
-            if searching {
-                do { try await Task.sleep(for: .milliseconds(140)) } catch { return }
-            }
-            await history.search(query)
+        .task(id: Search(text: term, revision: history.searchRevision)) {
+            await history.search(term, delay: .milliseconds(140))
         }
         .navigationTitle("阅读历史").navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -177,7 +190,7 @@ struct OnlineHistoryView: View {
         }
         .refreshable { await history.load() }
         .onDisappear { history.stopMetadata() }
-        .nativeTabPage(nonScrolling: !history.loading && history.items.isEmpty && history.error == nil)
+        .nativeTabPage(nonScrolling: empty)
     }
     private func progressDescription(_ entry: HistoryEntry) -> String {
         "第 \(entry.progress.index.displayNumber) / \(entry.summary.pageCount?.value ?? 0) 页 · \(modeName(entry.progress.readingMode))"

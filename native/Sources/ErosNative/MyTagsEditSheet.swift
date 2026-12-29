@@ -2,6 +2,42 @@ import SwiftUI
 import ErosCore
 import ErosServices
 
+extension View {
+    func watchMyTagsScope(_ validate: @escaping @MainActor () async -> Bool,
+                          onInvalid: @escaping @MainActor () -> Void = {}) -> some View {
+        task {
+            while !Task.isCancelled {
+                guard await validate() else {
+                    if !Task.isCancelled { onInvalid() }
+                    return
+                }
+                do { try await Task.sleep(for: .seconds(1)) } catch { return }
+            }
+        }
+    }
+}
+
+private struct MyTagsEditorLifecycle: ViewModifier {
+    let model: MyTagsWriteModel
+    let didSubmit: Bool
+    let dismiss: DismissAction
+
+    func body(content: Content) -> some View {
+        content
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(model.busy ? "停止等待" : didSubmit ? "关闭" : "取消") {
+                        if model.busy { model.cancelWaiting() } else { dismiss() }
+                    }
+                }
+            }
+            .task { await model.load() }
+            .watchMyTagsScope(model.validateScope) { dismiss() }
+            .onDisappear { model.cancelWaiting() }
+            .interactiveDismissDisabled(model.busy)
+    }
+}
+
 enum MyTagsEditorMode {
     case add, edit, remove, batchEdit, batchRemove
 
@@ -112,11 +148,6 @@ struct MyTagsEditSheet: View {
             .navigationTitle(title)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button(model.busy ? "停止等待" : didSubmit ? "关闭" : "取消") {
-                        if model.busy { model.cancelWaiting() } else { dismiss() }
-                    }
-                }
                 ToolbarItem(placement: .confirmationAction) {
                     if selection.mode.isRemoval {
                         Button("移除", role: .destructive) { confirmRemove = true }.disabled(!canSubmit)
@@ -126,18 +157,11 @@ struct MyTagsEditSheet: View {
                     }
                 }
             }
-            .task { await model.load() }
-            .task {
-                while !Task.isCancelled {
-                    guard await model.validateScope() else { dismiss(); return }
-                    do { try await Task.sleep(for: .seconds(1)) } catch { return }
-                }
-            }
+            .modifier(MyTagsEditorLifecycle(model: model, didSubmit: didSubmit, dismiss: dismiss))
             .onChange(of: watch) { _, value in if value { hide = false } }
             .onChange(of: hide) { _, value in if value { watch = false } }
             .onChange(of: watchMode) { _, value in if value == 1 { hideMode = 0 } }
             .onChange(of: hideMode) { _, value in if value == 1 { watchMode = 0 } }
-            .onDisappear { model.cancelWaiting() }
             .alert("移除选中的标签配置？", isPresented: $confirmRemove) {
                 Button("确认移除 \(selection.entries.count) 项", role: .destructive, action: submit)
                 Button("取消", role: .cancel) {}
@@ -146,7 +170,6 @@ struct MyTagsEditSheet: View {
             }
         }
         .presentationDetents([.medium, .large])
-        .interactiveDismissDisabled(model.busy)
     }
 
     private func submit() {
@@ -308,27 +331,14 @@ struct MyTagsSetEditSheet: View {
             .navigationTitle(selection.mode.title)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button(model.busy ? "停止等待" : didSubmit ? "关闭" : "取消") {
-                        if model.busy { model.cancelWaiting() } else { dismiss() }
-                    }
-                }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("保存", action: submit).disabled(didSubmit || !model.canStage || action == nil)
                         .accessibilityIdentifier("my-tags.set.save")
                 }
             }
-            .task { await model.load() }
-            .task {
-                while !Task.isCancelled {
-                    guard await model.validateScope() else { dismiss(); return }
-                    do { try await Task.sleep(for: .seconds(1)) } catch { return }
-                }
-            }
-            .onDisappear { model.cancelWaiting() }
+            .modifier(MyTagsEditorLifecycle(model: model, didSubmit: didSubmit, dismiss: dismiss))
         }
         .presentationDetents([.medium, .large])
-        .interactiveDismissDisabled(model.busy)
     }
 
     private func submit() {

@@ -551,7 +551,11 @@ private struct NativeDownloadSite {
     }
     private func apply(_ snapshot: SessionSnapshot) {
         let changedScope = state?.scope != snapshot.state.scope
-        if changedScope { loading?.cancel(); sources?.reset(); search?.resetForScopeChange() }
+        if changedScope {
+            loading?.cancel()
+            sources?.reset()
+            search?.resetForScopeChange(nextOwner: snapshot.state.scope.storage.accountID)
+        }
         state = snapshot.state
         localOnly = snapshot.localOnly
         exAvailable = snapshot.ehAuthenticated && snapshot.siteAccess?.ex == .verified && !snapshot.localOnly
@@ -904,6 +908,7 @@ struct OnlineFeedView: View {
     @State private var hiddenBudget = HiddenPageBudget()
     @State private var budgetContext: RequestContext?
     @State private var knownRuleTags = LibraryRuleTags()
+    @State private var ruleFilter = GalleryRuleFilter<GallerySummary> { $0 }
     private var ruleAccount: AccountID? {
         (libraryScope ?? feed.context?.scope)?.storage.accountID
     }
@@ -911,11 +916,13 @@ struct OnlineFeedView: View {
         guard libraryScope != nil, let account = ruleAccount else { return false }
         return rules.snapshots[account] == nil || (requiresRankingRuleTags && !feed.loadedRankingRuleTags)
     }
-    private var hiddenKeys: Set<GalleryKey> {
-        guard let account = ruleAccount else { return [] }
-        return LocalRuleEvaluator.hiddenKeys(in: feed.items, rules: rules.rules(account),
-            account: account, completeTags: knownRuleTags.tags(for: feed.context))
+    private var ruleProjection: GalleryRuleFilter<GallerySummary>.Result? {
+        guard let account = ruleAccount else { return nil }
+        let active = rules.rules(account)
+        return ruleFilter.apply(feed.items, rules: active, account: account,
+                                completeTags: active.isEmpty ? [:] : knownRuleTags.tags(for: feed.context))
     }
+    private var hiddenKeys: Set<GalleryKey> { ruleProjection?.hidden ?? [] }
     private struct HiddenLoadID: Equatable {
         let context: RequestContext?
         let pages: Int
@@ -956,11 +963,12 @@ struct OnlineFeedView: View {
         let queryID: UUID
     }
     var body: some View {
-        let hidden = hiddenKeys
+        let projection = ruleProjection
+        let hidden = projection?.hidden ?? []
         let lastPageHidden = !feed.lastPageKeys.isEmpty && feed.lastPageKeys.isSubset(of: hidden)
         let accountRules = ruleAccount.map { rules.rules($0) } ?? []
-        let visibleItems = (waitsForRules || feed.needsJapaneseTitles)
-            ? [] : feed.items.filter { !hidden.contains($0.reference.key) }
+        let ready = !waitsForRules && !feed.needsJapaneseTitles
+        let visibleItems = ready ? (projection?.visible ?? feed.items) : []
         let rowStatuses = galleryDownloads.rowStatuses(scope: feed.context?.scope)
         Group {
             if let libraryActions {
@@ -1055,7 +1063,7 @@ struct OnlineFeedView: View {
             else { automaticPagination.cancelPending() }
         }
         .observeGalleryDownloads(galleryDownloads, repository: downloadLibrary, scope: feed.context?.scope,
-            galleryIDs: Set(visibleItems.map { $0.reference.key.galleryID }))
+            galleryIDs: ready ? (projection?.galleryIDs ?? []) : [])
         .task(id: ruleAccount) {
             if let account = ruleAccount { await rules.load(account) }
         }
@@ -1187,8 +1195,9 @@ struct OnlineFeedView: View {
 
     private func currentLibraryRows() -> [LibraryFeedRow] {
         // A slow response can finish before SwiftUI sends its next representable update.
-        let hidden = hiddenKeys
-        return libraryRows(items: feed.items.filter { !hidden.contains($0.reference.key) },
+        let projection = ruleProjection
+        let hidden = projection?.hidden ?? []
+        return libraryRows(items: projection?.visible ?? feed.items,
             lastPageHidden: !feed.lastPageKeys.isEmpty && feed.lastPageKeys.isSubset(of: hidden))
     }
 

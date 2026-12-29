@@ -202,32 +202,61 @@ extension TranslatedCategoryText where Content == Text {
     }
 }
 
-struct TranslatedDownloadValues:View {
-    let title:String
-    let namespace:String
-    let values:[String]
-    let state:DownloadMetadataState
-    var full=false
-    @ObservedObject private var preferences=PreferencesStore.shared
-    @ObservedObject private var catalog=TranslationSettingsModel.shared
-    @State private var entries:[TagTranslationKey:TagTranslationEntry]=[:]
-    private var lookupID:TranslationLookupID {TranslationLookupID(keys:Array(values.compactMap{try? TagTranslationKey(namespace:namespace,original:$0)}.prefix(512)),version:catalog.lookupRevision)}
-    private var labels:[String] {values.map {original in
-        let key=try? TagTranslationKey(namespace:namespace,original:original)
-        return TagTranslationPresentation.text(original:original,translated:key.flatMap{entries[$0]?.localizedText},mode:preferences.value.tagTranslationDisplay)
-    }}
-    var body:some View {
-        Group {
+/// Row labels need only the localized names. A changed storage/catalog or recycled
+/// row falls back to the original labels until its own result arrives.
+struct ListTagNames<Content: View>: View {
+    let keys: [TagTranslationKey]
+    @ViewBuilder let content: (ListTranslationNames.Names, TagTranslationDisplayMode) -> Content
+    @ObservedObject private var preferences = PreferencesStore.shared
+    @ObservedObject private var catalog = TranslationSettingsModel.shared
+    private struct Lookup: Equatable {
+        let keys: [TagTranslationKey]
+        let version: UUID?
+    }
+    @State private var loaded: Lookup?
+    @State private var names: ListTranslationNames.Names = [:]
+
+    var body: some View {
+        let mode = preferences.value.tagTranslationDisplay
+        let reader = mode == .original ? nil : catalog.listNames
+        let lookup = Lookup(keys: Array(keys.prefix(512)), version: reader?.id)
+        content(loaded == lookup ? names : [:], mode)
+            .task(id: lookup) {
+                guard let reader, !lookup.keys.isEmpty, !Task.isCancelled else { return }
+                let result = await reader.request(lookup.keys).value
+                guard !Task.isCancelled, reader === catalog.listNames else { return }
+                var labels: ListTranslationNames.Names = [:]
+                for key in lookup.keys { labels[key] = result[key] }
+                names = labels
+                loaded = lookup
+            }
+    }
+}
+
+struct TranslatedDownloadValues: View {
+    let title: String
+    let namespace: String
+    let values: [String]
+    let state: DownloadMetadataState
+    var full = false
+
+    var body: some View {
+        let keys = values.map { try? TagTranslationKey(namespace: namespace, original: $0) }
+        ListTagNames(keys: keys.compactMap { $0 }) { names, mode in
+            let labels = zip(values, keys).map { original, key in
+                TagTranslationPresentation.text(original: original, translated: key.flatMap { names[$0] }, mode: mode)
+            }
             if full {
                 Section(title) {
-                    if state == .unknown {Text("待补全")}
-                    else if values.isEmpty {Text("未标注")}
-                    else {ForEach(Array(labels.enumerated()),id:\.offset) { _,label in Text(verbatim:label).fixedSize(horizontal:false,vertical:true).textSelection(.enabled)}}
+                    if state == .unknown { Text("待补全") }
+                    else if values.isEmpty { Text("未标注") }
+                    else {
+                        ForEach(Array(labels.enumerated()), id: \.offset) { _, label in
+                            Text(verbatim: label).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                        }
+                    }
                 }
-            } else {Text(verbatim:title+"："+DownloadMetadataPresentation.summary(labels,state:state))}
-        }.task(id:lookupID) {
-            entries=[:];let snapshot=await catalog.lookup(lookupID.keys)
-            if !Task.isCancelled {entries=snapshot?.entries ?? [:]}
+            } else { Text(verbatim: title + "：" + DownloadMetadataPresentation.summary(labels, state: state)) }
         }
     }
 }

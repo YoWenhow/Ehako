@@ -242,6 +242,9 @@ public actor DownloadCoordinator {
         return info ?? DownloadGalleryInfo(summary: item.summary)
     }
 
+    // Check even when the target contains no completed items to preview.
+    func checkConversionScope(_ scope: SessionScope) async throws { try await check(scope) }
+
     public func conversionPreview(_ item: DownloadLibraryItem, scope: SessionScope) async throws -> DownloadConversionPreview {
         try await check(scope)
         guard item.owner == scope.storage.accountID else { throw AppError.staleSession }

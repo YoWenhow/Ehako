@@ -141,12 +141,7 @@ struct MyTagsReadView: View {
             await model.select(id)
             if !Task.isCancelled, requestedSelection == id { requestedSelection = nil }
         }
-        .task {
-            while !Task.isCancelled {
-                guard await model.validateScope() else { return }
-                do { try await Task.sleep(for: .seconds(1)) } catch { return }
-            }
-        }
+        .watchMyTagsScope(model.validateScope)
         .task(id: freshSnapshot?.fetchedAt) {
             if let freshSnapshot { await reconciler.reconcile(freshSnapshot) }
         }

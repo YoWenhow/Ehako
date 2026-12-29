@@ -20,14 +20,19 @@ struct PreviewBitmapKey: Hashable {
     static let shared = PreviewBitmaps()
     let memory = PreviewRenderMemory<PreviewBitmapKey, UIImage>(maximumCost: 24 * 1024 * 1024, maximumCount: 160)
     let downloadCovers = PreviewRenderMemory<LocalDownloadCoverKey, UIImage>(maximumCost: 16 * 1024 * 1024, maximumCount: 96)
+    private(set) var epoch: UInt64 = 0
+    func clearPreviews() async {
+        epoch &+= 1
+        memory.clear()
+        await PreviewRasterDecoder.shared.clear()
+    }
     private var observer: NSObjectProtocol?
     private init() {
         observer = NotificationCenter.default.addObserver(forName: UIApplication.didReceiveMemoryWarningNotification,
             object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor [weak self] in
-                self?.memory.clear()
                 self?.downloadCovers.clear()
-                await PreviewRasterDecoder.shared.clear()
+                await self?.clearPreviews()
             }
         }
     }
@@ -39,14 +44,18 @@ actor PreviewRasterDecoder {
     static let shared = PreviewRasterDecoder()
     private struct SourceKey: Hashable { let url: URL; let scope: SessionScope }
     private var sprites = ReaderMemoryCache<SourceKey, CGImage>(maximumCost: 16 * 1024 * 1024, maximumCount: 3)
-    func clear() { sprites.clear() }
+    private var epoch: UInt64 = 0
+    func clear() { epoch &+= 1; sprites.clear() }
     func image(for key: PreviewBitmapKey, loader: PreviewImageLoader) async throws -> CGImage {
         guard let url = key.url else { throw AppError.invalidInput }
+        let started = epoch
         try await loader.validate(scope: key.scope)
         let disk = await loader.diskCache
         let diskKey = PreviewRasterKey(url: url, storage: key.scope.storage, width: key.width, height: key.height, offset: key.offset, imagePageURL: key.imagePageURL)
         let ticket = try? await disk?.writeTicket(scope: key.scope)
-        if let stored = try? await disk?.read(diskKey, scope: key.scope), let restored = restore(stored) {
+        let stored = try? await disk?.read(diskKey, scope: key.scope)
+        guard started == epoch else { throw CancellationError() }
+        if let stored, let restored = restore(stored) {
             try Task.checkCancellation(); return restored
         }
         let sourceKey = SourceKey(url: url, scope: key.scope)
@@ -56,6 +65,7 @@ actor PreviewRasterDecoder {
             return result
         }
         let data = try await loader.load(url: url, scope: key.scope)
+        guard started == epoch else { throw CancellationError() }
         try Task.checkCancellation()
         // Other crops of this same sprite may have completed while awaiting IO.
         if let width = key.width, let height = key.height, let sprite = sprites.value(for: sourceKey) {

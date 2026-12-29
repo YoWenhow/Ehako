@@ -6,6 +6,7 @@ import ErosNetworking
 @testable import ErosPersistence
 @testable import ErosServices
 import F21ArchiveExtraction
+import ZIPFoundation
 
 private actor F20PostGate {
     private var started = false
@@ -1486,6 +1487,134 @@ struct ArchiveOperationServiceTests {
         try await coordinator.delete(id:id,scope:scope)
         #expect(try installer.retainedArchive(jobID:id) == nil)
         #expect(try await database.download(jobID:id,scope:scope.storage) == nil)
+        await database.close()
+    }
+}
+
+extension ArchiveOperationServiceTests {
+    enum PublicationSample: CaseIterable, Sendable {
+        case clean, metadata, repeated, changedBytes, missing, replaced, receipt, symlink, directory, cancelled
+    }
+
+    @Test(arguments: PublicationSample.allCases)
+    func sharedPublicationReopensOnlyOnceForChangedStatus(_ sample: PublicationSample) async throws {
+        let url = storeURL(), root = url.deletingLastPathComponent()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let layout = StorageLayout(applicationSupport: root.appendingPathComponent("support"),
+            documents: root.appendingPathComponent("documents"), caches: root.appendingPathComponent("cache"),
+            temporary: root.appendingPathComponent("temp"), requiresSharedDownloads: true)
+        let files = FileManager.default, directory = layout.documentsDownloads
+        try files.createDirectory(at: directory, withIntermediateDirectories: true)
+        let inspected = try DownloadStorageFiles.DirectoryIdentity.inspect(directory)
+        let identity = try #require(inspected)
+        let shared = PublicDownloadRoot(layout: layout, registrationID: UUID(), identity: identity,
+            manifest: .init(entries: [], missingPages: 0), lease: nil)
+        let store = try ArchiveOperationStore(url: url), wire = F20CreateWire(), peer = F20Peer(ready: true)
+        let sessions = MutableSessionProvider(SessionState(scope: scope, authentication: .authenticated))
+        let database = try await SQLiteDatabase.open(url: root.appendingPathComponent("library.sqlite"))
+        let checks = Mutex(0), transfers = Mutex(0), reads = Mutex(0)
+        let image = try #require(Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="))
+        let installer = ArchiveFileInstaller(stagingRoot: layout.archiveStaging, downloadsRoot: directory,
+            validate: { bytes in
+                guard bytes == image else { throw AppError.unsupportedContent }
+                checks.withLock { $0 += 1 }
+            }, publicRoot: shared)
+        let service = service(store: store, wire: wire, peer: peer, sessions: sessions,
+            database: database, installer: installer, archiveFileHop: { _, stage in
+                transfers.withLock { $0 += 1 }
+                let file = stage.appendingPathComponent("archive.zip")
+                let zip = try Archive(url: file, accessMode: .create)
+                for n in 1...55 {
+                    try zip.addEntry(with: "\(n).png", type: .file, uncompressedSize: Int64(image.count)) { offset, size in
+                        image.subdata(in: Int(offset)..<(Int(offset) + size))
+                    }
+                }
+                return file
+            })
+        let reader = ArchiveQuoteService(client: HTTPClient(transport: wire, policy: policy), sessions: sessions)
+        let input = try request()
+        let offer = try #require(await reader.read(input).first)
+        let prepared = try await service.create(confirmed: offer, request: input)
+        let summary = try GallerySummary(reference: input.reference, title: "Synthetic", pageCount: NonnegativeCount(55))
+        let id = try await StorageDocuments.$observePublicationRead.withValue({ file in
+            let read = reads.withLock { $0 += 1; return $0 }
+            // Reach page 3 so a successful reread must include the earlier pages.
+            guard read == 3 || (read == 6 && sample == .repeated) else { return }
+            let folder = file.deletingLastPathComponent()
+            Thread.sleep(forTimeInterval: 0.003)
+            switch sample {
+            case .clean: break
+            case .metadata, .repeated, .receipt, .cancelled:
+                try files.setAttributes([.posixPermissions: read == 3 ? 0o600 : 0o640], ofItemAtPath: file.path)
+                if sample == .receipt {
+                    let receipt = folder.appendingPathComponent("receipt.json")
+                    try (Data(contentsOf: receipt) + Data([32])).write(to: receipt)
+                }
+                if sample == .cancelled { withUnsafeCurrentTask { $0?.cancel() } }
+            case .changedBytes:
+                var bytes = image
+                bytes[bytes.count - 1] ^= 1
+                try bytes.write(to: file)
+            case .missing:
+                try files.removeItem(at: file)
+            case .replaced:
+                try image.write(to: file, options: .atomic)
+            case .symlink:
+                try files.removeItem(at: file)
+                try files.createSymbolicLink(at: file, withDestinationURL: folder.appendingPathComponent("0.img"))
+            case .directory:
+                try files.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+                let original = root.appendingPathComponent("moved")
+                try files.moveItem(at: folder, to: original)
+                try files.copyItem(at: original, to: folder)
+            }
+        }) {
+            try await service.enqueueDownload(request: input, summary: summary, variant: .original)
+        }
+        let deadline = ContinuousClock.now + .seconds(12)
+        while ContinuousClock.now < deadline {
+            if let state = try await database.download(jobID: id, scope: scope.storage)?.job.state,
+               [.completed, .failed, .paused].contains(state),
+               let operation = try await store.operation(key: prepared.contentKey),
+               [.completed, .paused].contains(operation.state) { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let row = try #require(await database.download(jobID: id, scope: scope.storage))
+        let operation = try #require(await store.operation(key: prepared.contentKey))
+        #expect(operation.id == prepared.id && operation.downloadJobID == row.job.id)
+        #expect(await wire.counts().1 == 1)
+        #expect(transfers.withLock { $0 } == 1)
+        switch sample {
+        case .clean, .metadata:
+            #expect(operation.state == .completed && row.job.state == .completed)
+            #expect(reads.withLock { $0 } == (sample == .clean ? 55 : 58))
+            #expect(checks.withLock { $0 } == (sample == .clean ? 110 : 112))
+            #expect(row.pages.count == 55)
+            for page in row.pages {
+                #expect(try await database.completedReaderPage(jobID: row.job.id,
+                    galleryID: input.reference.key.galleryID, index: page.index, account: scope.storage.accountID) != nil)
+            }
+            let recovered = try installer.recover(jobID: row.job.id, expectedPages: 55)
+            #expect(recovered == row.pages)
+            #expect(try await ArchiveOperationStore(url: url).operation(key: prepared.contentKey) == operation)
+        default:
+            #expect(row.job.state == (sample == .cancelled ? .paused : .failed) && operation.state == .paused)
+            #expect(row.pages.allSatisfy { $0.state != .completed })
+            let issue = operation.transferIssue
+            switch sample {
+            case .repeated: #expect(issue?.publicationIssue == .changed)
+            case .changedBytes: #expect(issue?.publicationIssue == .digest)
+            case .receipt: #expect(issue?.publicationIssue == .receipt)
+            case .directory: #expect(issue?.publicationIssue == .directory)
+            case .cancelled: #expect(issue?.reason == .interrupted)
+            default: #expect(issue?.publicationIssue == .read)
+            }
+            #expect(reads.withLock { $0 } == ([.repeated, .changedBytes].contains(sample) ? 6 : 3))
+            if sample != .cancelled {
+                #expect(DownloadBatchCandidate.archiveActions(state: row.job.state, operation: operation,
+                    session: await sessions.current(), running: false).isEmpty)
+            }
+        }
         await database.close()
     }
 }

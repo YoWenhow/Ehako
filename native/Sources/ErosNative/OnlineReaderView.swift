@@ -418,8 +418,7 @@ struct OnlineReaderView: View {
                     onZoomChanged: updateZoom)
                     .ignoresSafeArea(.container)
                     .id(sourceRevision)
-                    .accessibilityAction(named: "下一组") { turn(1) }
-                    .accessibilityAction(named: "上一组") { turn(-1) }
+                    .accessibilityActions { turnActions }
             } else if doublePage {
                 ProgressView("正在准备双页…")
             } else {
@@ -439,8 +438,7 @@ struct OnlineReaderView: View {
                     .ignoresSafeArea(.container)
                     .accessibilityElement(children: .contain)
                     .accessibilityLabel(singlePageAccessibilityLabel)
-                    .accessibilityAction(named: "下一页") { turn(1) }
-                    .accessibilityAction(named: "上一页") { turn(-1) }
+                    .accessibilityActions { turnActions }
             }
     }
     @ViewBuilder private var readerPlaceholder: some View {
@@ -722,12 +720,25 @@ struct OnlineReaderView: View {
         }
         return ReaderAdjacentPreview(pages: pages)
     }
-    private func turn(_ delta: Int) {
-        autoAdvance.pause(.manualNavigation)
-        guard let page = try? PageIndex(selected), let policy = spreadPolicy,
-              let position = try? policy.neighbor(from: page, direction: delta > 0 ? .next : .previous) else { return }
-        updateZoom(false)
-        navigate(to: position.mainPage.value)
+    @ViewBuilder private var turnActions: some View {
+        let key = presentationKey
+        if neighbor(.next) != nil {
+            Button(doublePage ? "下一组" : "下一页") { turn(.next, from: key) }
+        }
+        if neighbor(.previous) != nil {
+            Button(doublePage ? "上一组" : "上一页") { turn(.previous, from: key) }
+        }
+    }
+
+    private func neighbor(_ direction: SpreadNavigation) -> PageIndex? {
+        guard viewportActive, model.mode != .vertical, let page = try? PageIndex(selected),
+              let policy = spreadPolicy else { return nil }
+        return try? policy.neighbor(from: page, direction: direction)?.mainPage
+    }
+
+    private func turn(_ direction: SpreadNavigation, from key: String) {
+        guard key == presentationKey, let page = neighbor(direction) else { return }
+        _ = swipe(to: page.value)
     }
 
     private func navigate(to page: Int) {

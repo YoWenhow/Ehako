@@ -8,6 +8,14 @@ import ErosPersistence
     private var loaded: Set<GalleryID> = []
     private var pages: [GalleryID: Int] = [:]
     private var request = UUID()
+    private var readIDs: Set<GalleryID> = []
+
+    public func filterInput(_ ids: Set<GalleryID>, scope: SessionScope) -> DownloadFilterInput<Set<GalleryID>> {
+        guard !ids.isEmpty else { return .ready([]) }
+        guard scope == self.scope else { return .loading }
+        if failed { return .failed }
+        return ids == loaded ? .ready(readIDs) : .loading
+    }
     public private(set) var failed = false
     public init() {}
 
@@ -26,7 +34,7 @@ import ErosPersistence
         guard !Task.isCancelled else { return }
         let token = UUID()
         request = token
-        if self.scope != scope { self.scope = scope; loaded = []; pages = [:] }
+        if self.scope != scope { self.scope = scope; loaded = []; pages = [:]; readIDs = [] }
         loaded.formIntersection(ids)
         failed = false
         guard !ids.isEmpty else { return }
@@ -37,14 +45,16 @@ import ErosPersistence
                 let latest = try await database.latestProgress(account: scope.storage.accountID, ids: ids)
                 let current = try await sessions.current()
                 guard !Task.isCancelled, request == token else { return }
-                guard current.scope == scope else { loaded = []; pages = [:]; return }
+                guard current.scope == scope else { loaded = []; pages = [:]; readIDs = []; return }
                 let next = latest.mapValues { $0.index.value }
                 if next != pages { pages = next }
+                let records = Set(next.keys)
+                if records != readIDs { readIDs = records }
                 if loaded != ids { loaded = ids }
                 failed = false
             } catch {
                 guard !Task.isCancelled, request == token else { return }
-                loaded = []; pages = [:]; failed = true
+                loaded = []; pages = [:]; readIDs = []; failed = true
             }
         }
     }

@@ -83,3 +83,44 @@ extension ReadingInsightsTests {
         #expect(results.first?.id != results.last?.id)
     }
 }
+
+extension ReadingInsightsTests {
+    @Test @MainActor func unconfirmedIntervalsStayWithTheirOwnerAndAreNotReplayed() async throws {
+        let sink = IntervalSink()
+        var clock = 0.0
+        let end = date(2)
+        let other = AccountID(UUID())
+        let recorder = ReadingRecorder(owner: owner, gallery: try GalleryID(1), uptime: { clock },
+            now: { end }, authors: { [] }, save: { interval in
+                if interval.seconds == 12 { throw AppError.storageFull }
+                await sink.add(interval)
+                if interval.seconds == 3 { throw AppError.cancelled }
+            })
+        #expect(!ReadingRecorder.hasUnconfirmedWrites(for: owner))
+        for seconds in [12.0, 3.0, 5.0] {
+            recorder.visible([0], total: 5)
+            clock += seconds
+            recorder.finish()
+            recorder.finish()
+            await ReadingRecorder.flush(owner: owner)
+            #expect(ReadingRecorder.hasUnconfirmedWrites(for: owner))
+            #expect(!ReadingRecorder.hasUnconfirmedWrites(for: other))
+        }
+        let saved = await sink.values
+        #expect(saved.map { $0.seconds } == [3, 5])
+        #expect(saved.first?.id != saved.last?.id)
+    }
+
+    @Test @MainActor func invalidIntervalIsReportedWithoutSubmitting() async throws {
+        let sink = IntervalSink()
+        var clock = 0.0
+        let recorder = ReadingRecorder(owner: owner, gallery: try GalleryID(3), uptime: { clock },
+            now: { Date(timeIntervalSince1970: .infinity) }, authors: { [] }, save: { await sink.add($0) })
+        recorder.visible([0], total: 1)
+        clock = 4
+        recorder.finish()
+        await ReadingRecorder.flush(owner: owner)
+        #expect(ReadingRecorder.hasUnconfirmedWrites(for: owner))
+        #expect(await sink.values.isEmpty)
+    }
+}

@@ -114,8 +114,9 @@ struct OnlineDetailView: View {
     }
     @State private var websiteFavoriteSheet: WebsiteFavoriteSheet?
     @State private var selectedInformation: GalleryInformation?
-    @State private var downloadState:DownloadJobState?
-    @State private var archiveDownloadStatus = ArchiveDownloadStatus()
+    private var archiveDownloadStatus: ArchiveDownloadStatus { local.archives }
+    @State private var progressRetry = UUID()
+    @State private var downloadsRetry = UUID()
     @Environment(\.scenePhase) private var phase
     @Environment(\.openReader) private var openReader
     @Environment(\.openDetailSearch) private var openDetailSearch
@@ -149,9 +150,8 @@ struct OnlineDetailView: View {
     }
     @ScaledMetric(relativeTo: .footnote) private var footerMessageHeight: CGFloat = 36
     @ScaledMetric(relativeTo: .caption) private var tagFontSize = DetailTagMetrics.fontSize
-    @State private var savedPage: PageIndex?
     @State private var interactionSheet: GalleryInteractionSheet.Destination?
-    @State private var localFavorites: LocalFavoritesViewModel
+    @State private var local: GalleryDetailLocalState
     init(services: AppContainer, previews: PreviewImageLoader, route: GalleryDetailRoute,
         downloads: DownloadCoordinator? = nil, readOnly: Bool = false, router: GalleryDetailRouter? = nil,
         websiteFavoritesAvailable: Bool, readerPipeline: ImagePipeline? = nil) {
@@ -164,7 +164,8 @@ struct OnlineDetailView: View {
         self.previews = previews
         _model = State(initialValue: GalleryDetailViewModel(repository: services.galleries,
             downloadLibrary: DownloadDetailMetadataService(database: services.database, sessions: services.sessions), router: router))
-        _localFavorites = State(initialValue: LocalFavoritesViewModel(database: services.database, sessions: services.sessions, scope: route.scope))
+        _local = State(initialValue: GalleryDetailLocalState(galleryID: route.reference.key.galleryID,
+            scope: route.scope, database: services.database, sessions: services.sessions))
         let request = readOnly ? nil : try? GalleryRequest(reference: route.reference, scope: route.scope)
         _websiteFavorites = State(initialValue: request.map {
             RemoteFavoriteEditorModel(repository: services.remoteFavorites, sessions: services.sessions, request: $0)
@@ -202,6 +203,7 @@ struct OnlineDetailView: View {
     }
 
     var body: some View {
+        let observesLocalState = detailIsVisible && phase == .active
         Group {
             if let detail = model.detail, showsBlockedNotice {
                 LocalRuleDetailNotice(summary: detail.summary, tags: detail.tags, account: scope.storage.accountID,
@@ -336,8 +338,12 @@ struct OnlineDetailView: View {
             guard let context = activeRatingContext else { return }
             await loadActiveRating(context)
         }
-        .task { await observeReadingProgress() }
-        .task { await localFavorites.load() }
+        .task(id: observesLocalState ? progressRetry : nil) {
+            if observesLocalState { await local.observeProgress() }
+        }
+        .task(id: observesLocalState) {
+            if observesLocalState { await local.loadFavorite() }
+        }
         .task(id: websiteFavoritesAvailable) {
             if websiteFavoritesAvailable { await websiteFavorites?.loadStatus() }
         }
@@ -347,19 +353,8 @@ struct OnlineDetailView: View {
                 websiteFavoriteSheet = nil
             }
         }
-        .task(id:phase) {
-            guard phase == .active else { return }
-            while !Task.isCancelled {
-                do {
-                    guard try await services.sessions.current().scope == scope else { return }
-                    let states = try await services.database.galleryDetailDownloadStates(
-                        galleryID: reference.key.galleryID, account: scope.storage.accountID)
-                    guard !Task.isCancelled, try await services.sessions.current().scope == scope else { return }
-                    downloadState = states.pages
-                    archiveDownloadStatus = states.archives
-                    try await Task.sleep(for:.seconds(2))
-                } catch { return }
-            }
+        .task(id: observesLocalState && downloads != nil ? downloadsRetry : nil) {
+            if observesLocalState, downloads != nil { await local.observeDownloads() }
         }
         .sheet(item: $websiteFavoriteSheet) { destination in
             if let websiteFavorites {
@@ -390,20 +385,6 @@ struct OnlineDetailView: View {
               (try? await services.sessions.current().scope) == request.scope,
               !Task.isCancelled, activeRatingContext == context else { return }
         model.acceptRatingRead(read, request: request)
-    }
-
-    private func observeReadingProgress() async {
-        let galleryID = reference.key.galleryID
-        let updates = await services.database.watchAccountProgress(galleryID: galleryID, account: scope.storage.accountID)
-        for await _ in updates {
-            do {
-                let progress = try await services.history.load(galleryID: galleryID, scope: scope.storage)
-                guard try await services.sessions.current().scope == scope, !Task.isCancelled else { return }
-                savedPage = progress?.index
-            } catch {
-                if Task.isCancelled { return }
-            }
-        }
     }
 
     private func refreshVisibleDetail() async {
@@ -671,7 +652,14 @@ struct OnlineDetailView: View {
         detailActions(detail)
             .detailSectionEntrance(firstContentEntrance?.cue(for: .actions), player: bodyEntrancePlayer)
         if model.metadataSaveFailed { Text("下载标签未能保存，稍后可刷新详情重试。").font(.footnote).foregroundStyle(.secondary) }
-        if localFavorites.error != nil { Text("本地收藏保存或读取失败，请重试。").font(.footnote).foregroundStyle(.secondary) }
+        if local.favoriteFailed {
+            Button("本地收藏状态未确认，重试读取") {
+                Task { await local.loadFavorite() }
+            }.font(.footnote).disabled(local.favoriteBusy)
+        }
+        if downloads != nil, local.downloadsFailed {
+            Button("下载状态读取失败，重试读取") { downloadsRetry = UUID() }.font(.footnote)
+        }
         if preferences.value.showsGalleryTags {
             VStack(alignment:.leading,spacing:8) {
                 ForEach(Array(detail.tags.enumerated()), id: \.offset) { index, group in
@@ -827,7 +815,7 @@ struct OnlineDetailView: View {
         }
     }
     private var downloadAppearance:(icon:String,title:String) {
-        switch downloadState {
+        switch local.pages {
         case .completed: ("checkmark.circle.fill","已下载")
         case .queued,.resolving,.downloading: ("arrow.down.circle.fill","下载中")
         case .paused: ("pause.circle","已暂停")
@@ -839,11 +827,18 @@ struct OnlineDetailView: View {
         }
     }
     @ViewBuilder private func favoriteButtons(_ detail:GalleryDetail) -> some View {
-        Button { Task { await localFavorites.set(detail.summary,saved:!localFavorites.contains(reference.key.galleryID)) } } label: {
-            VStack(spacing:2) { Image(systemName:localFavorites.contains(reference.key.galleryID) ? "heart.fill" : "heart"); Text("本地").font(.caption2) }.frame(minWidth:38,minHeight:44)
+        let saved = local.favorite
+        Button {
+            guard let saved else { return }
+            Task { await local.setFavorite(detail.summary, saved: !saved) }
+        } label: {
+            VStack(spacing: 2) {
+                Image(systemName: saved == nil ? "ellipsis.circle" : (saved == true ? "heart.fill" : "heart"))
+                Text("本地").font(.caption2)
+            }.frame(minWidth: 38, minHeight: 44)
         }.buttonStyle(.plain).foregroundStyle(.orange)
-            .accessibilityLabel(localFavorites.contains(reference.key.galleryID) ? "移除本地收藏" : "加入本地收藏")
-            .disabled(localFavorites.loading || localFavorites.pending.contains(reference.key.galleryID))
+            .accessibilityLabel(saved.map { $0 ? "移除本地收藏" : "加入本地收藏" } ?? "本地收藏状态未确认")
+            .disabled(saved == nil || local.favoriteBusy)
         if websiteFavoritesAvailable, let websiteFavorites {
             WebsiteFavoriteButton(isFavorite: websiteFavorites.form?.isFavorite == true, busy: websiteFavoriteTask != nil,
                 enabled: websiteFavoriteActionEnabled, activate: activateWebsiteFavorite, chooseGroup: chooseWebsiteFavorite)
@@ -855,14 +850,23 @@ struct OnlineDetailView: View {
     }
 
     @ViewBuilder private var readButton:some View {
-        if let savedPage {
+        switch local.progress {
+        case .loading:
+            ProgressView().frame(minWidth: 44, minHeight: 44).accessibilityLabel("正在读取阅读进度")
+        case .failed:
+            Button { progressRetry = UUID() } label: {
+                Label("重试读取进度", systemImage: "arrow.clockwise")
+            }.buttonStyle(.bordered).appAccentTint()
+        case .saved(let page):
             Button { openReader(.online(reference, nil, scope, webtoonHint: readerWebtoonHint, prefersDownload: true)) } label: {
-                Label("继续 \(savedPage.displayNumber)", systemImage: "book.fill")
+                Label("继续 \(page.displayNumber)", systemImage: "book.fill")
             }.buttonStyle(.borderedProminent).appAccentTint()
-        } else if let first = try? PageIndex(0) {
-            Button { openReader(.online(reference, first, scope, webtoonHint: readerWebtoonHint, prefersDownload: true)) } label: {
-                Label("阅读", systemImage: "book.fill")
-            }.buttonStyle(.borderedProminent).appAccentTint()
+        case .none:
+            if let first = try? PageIndex(0) {
+                Button { openReader(.online(reference, first, scope, webtoonHint: readerWebtoonHint, prefersDownload: true)) } label: {
+                    Label("阅读", systemImage: "book.fill")
+                }.buttonStyle(.borderedProminent).appAccentTint()
+            }
         }
     }
 
@@ -1037,9 +1041,11 @@ struct OnlinePreview: View {
                 try Task.checkCancellation(); validated = true
                 if bitmap.value != nil { PreviewBitmaps.shared.memory.touch(key); return }
                 guard failure == nil else { return }
+                let epoch = PreviewBitmaps.shared.epoch
                 let decoded = try await PreviewRasterDecoder.shared.image(for: key, loader: loader)
                 try await loader.validate(scope: scope)
                 try Task.checkCancellation()
+                guard epoch == PreviewBitmaps.shared.epoch else { return }
                 PreviewBitmaps.shared.memory.insert(UIImage(cgImage: decoded), for: key, cost: decoded.bytesPerRow * decoded.height)
             } catch is CancellationError {} catch {
                 guard !Task.isCancelled else { return }

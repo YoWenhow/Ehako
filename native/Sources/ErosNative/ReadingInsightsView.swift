@@ -21,6 +21,10 @@ struct ReadingInsightsView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 if let result {
+                    if ReadingRecorder.hasUnconfirmedWrites(for: scope.storage.accountID) {
+                        Label("本次使用期间有阅读记录未能确认保存，统计可能不完整。", systemImage: "exclamationmark.triangle")
+                            .font(.subheadline).foregroundStyle(.secondary)
+                    }
                     streak(result.currentStreak, longest: false)
                     if let longest = result.longerStreak { streak(longest, longest: true) }
                     Text("每日活动").font(.headline).accessibilityAddTraits(.isHeader)
@@ -63,7 +67,10 @@ struct ReadingInsightsView: View {
             guard !Task.isCancelled, ticket == revision else { return }
             calendar = local
             result = value
-            if let selectedYear, value.years[selectedYear] == nil { self.selectedYear = nil }
+            if value.years.count < 2 {
+                selectedYear = nil
+                if expanded == "年份" { expanded = nil }
+            } else if let selectedYear, value.years[selectedYear] == nil { self.selectedYear = nil }
         } catch {
             guard !Task.isCancelled, ticket == revision else { return }
             result = nil
@@ -124,11 +131,11 @@ struct ReadingInsightsView: View {
         .font(.caption).insightsCard()
     }
 
-    private func monthly(_ value: ReadingInsights) -> some View {
+    @ViewBuilder private func monthly(_ value: ReadingInsights) -> some View {
         let bars = value.months(year: selectedYear)
         let maxBooks = max(bars.max() ?? 0, 1)
         let hasYears = value.years.count > 1
-        return VStack(alignment: .leading, spacing: 12) {
+        let chart = VStack(alignment: .leading, spacing: 12) {
             HStack {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("画廊").foregroundStyle(.secondary)
@@ -167,9 +174,11 @@ struct ReadingInsightsView: View {
             }
         }
         .insightsCard()
-        .contentShape(Rectangle())
-        .onTapGesture { if hasYears { toggle("年份") } }
-        .accessibilityAction(named: "选择年份") { if hasYears { toggle("年份") } }
+        if hasYears {
+            chart.contentShape(Rectangle())
+                .onTapGesture { toggle("年份") }
+                .accessibilityAction(named: "选择年份") { toggle("年份") }
+        } else { chart }
     }
 
     private func toggle(_ name: String) { expanded = expanded == name ? nil : name }

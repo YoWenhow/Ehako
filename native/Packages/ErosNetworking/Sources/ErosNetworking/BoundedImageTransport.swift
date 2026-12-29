@@ -49,6 +49,7 @@ public struct BoundedImageTransport: HTTPTransport {
                   let location = ResponseClassifier.header("location", in: response),
                   let url = URL(string: location, relativeTo: response.finalURL)?.absoluteURL else { return response }
             await ReaderLog.record(.redirect, request: request.id, url: url, attempt: hop)
+            guard !request.isReaderOrigin else { throw ReaderAccessFailure(.redirectAddress) }
             guard hop < 3 else { throw ReaderAccessFailure(.redirectLimit) }
             do { try policy.validate(url, scope: request.scope, allowMedia: true) }
             catch AppError.accessDenied {

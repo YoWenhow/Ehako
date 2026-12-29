@@ -402,11 +402,12 @@ private struct AccountAvatar: View {
     let profile: ProfileRecord
     let scope: SessionScope
     let revision: UUID
-    @State private var image: UIImage?
+    @State private var loaded: (Lookup, UIImage)?
 
     var body: some View {
+        let lookup = Lookup(profile: profile.id, url: profile.avatarURL, revision: revision, scope: scope)
         Group {
-            if let image {
+            if let (key, image) = loaded, key == lookup {
                 Image(uiImage: image).resizable().scaledToFill()
             } else {
                 Image(systemName: "person.crop.circle").resizable().scaledToFit().foregroundStyle(.secondary)
@@ -415,11 +416,9 @@ private struct AccountAvatar: View {
         .frame(width: 52, height: 52)
         .clipShape(Circle())
         .accessibilityHidden(true)
-        .task(id: Lookup(profile: profile.id, url: profile.avatarURL, revision: revision, scope: scope)) {
-            image = ForumAvatarThumbnail.image(for: profile)
-            if image == nil, let current = await account.cachedAvatar(for: profile, scope: scope), !Task.isCancelled {
-                image = current
-            }
+        .task(id: lookup) {
+            let value = await account.cachedAvatar(for: profile, scope: scope)
+            if !Task.isCancelled { loaded = value.map { (lookup, $0) } }
         }
     }
 }

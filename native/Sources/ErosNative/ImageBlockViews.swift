@@ -193,6 +193,8 @@ struct ImageBlockSettingsView: View {
     @ObservedObject private var catalog = ImageBlockCatalog.shared
     @ObservedObject private var privacy = PrivacyController.shared
     @State private var entries: [BlockImageEntry] = []
+    @State private var hasLoaded = false
+    @State private var request = UUID()
     @State private var selectedPreview: BlockImageEntry?
     @State private var error: String?
     @State private var deleting: BlockImageEntry?
@@ -230,7 +232,11 @@ struct ImageBlockSettingsView: View {
                 .swipeActions { Button("删除", role: .destructive) { deleting = entry } }
             }
             if entries.isEmpty && error == nil {
-                Text("暂无图像屏蔽规则").foregroundStyle(.secondary).background(NativeMainScrollAnchor())
+                if hasLoaded {
+                    Text("暂无图像屏蔽规则").foregroundStyle(.secondary).background(NativeMainScrollAnchor())
+                } else {
+                    ProgressView("正在读取图像屏蔽规则").background(NativeMainScrollAnchor())
+                }
             }
         }.navigationTitle("图像屏蔽").navigationBarTitleDisplayMode(.inline)
             .task(id: "\(owner.value)-\(catalog.revision)") { await load() }
@@ -253,11 +259,16 @@ struct ImageBlockSettingsView: View {
         .nativeTabPage()
     }
     private func load() async {
+        let ticket = UUID()
+        request = ticket
         do {
             let values = try await service.entries(owner: owner)
-            try Task.checkCancellation()
-            entries = values; error = nil
-        } catch is CancellationError {} catch { self.error = "图像规则读取失败，请重试。" }
+            guard !Task.isCancelled, request == ticket else { return }
+            entries = values; error = nil; hasLoaded = true
+        } catch is CancellationError {} catch {
+            guard !Task.isCancelled, request == ticket else { return }
+            self.error = "图像规则读取失败，请重试。"
+        }
     }
 }
 
