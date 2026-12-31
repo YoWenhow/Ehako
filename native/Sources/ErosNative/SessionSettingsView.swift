@@ -181,7 +181,11 @@ struct CurrentAccountView: View {
             Button("本机 Cookie 导入", systemImage: "square.and.arrow.down") { loginRequest = ProfileLoginRequest(method: .localImport, site: preferredSite) }
         } label: {
             Text(title).appAccentForeground()
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.vertical, 16)
+                .contentShape(Rectangle())
         }
+        .listRowInsets(.vertical, 0)
         .disabled(account.busy || verifying)
     }
 

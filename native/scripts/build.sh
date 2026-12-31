@@ -1,21 +1,41 @@
 #!/usr/bin/env bash
-# Produce and verify an unsigned IPA only; signing/install are explicit separate commands.
+# Build the iPhone product without signing. Installation is a separate command.
 set -euo pipefail
-script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-source "$script_dir/env.sh"
-cd "$script_dir/.."
+cd "$(dirname -- "${BASH_SOURCE[0]}")/.."
+source scripts/env.sh
+source scripts/xcode-build.sh
 configuration=${1:-debug}
-case "$configuration" in debug|release) ;; *) echo 'Usage: build.sh [debug|release]' >&2; exit 64 ;; esac
-mkdir -p "dist/$configuration"
-swift package resolve --force-resolved-versions
-xtool dev build --configuration "$configuration" --triple arm64-apple-ios27.0 --ipa
-python3 scripts/verify-ipa.py xtool/ErosNative.ipa --require-file-sharing --expected-icon-catalog Resources/AppIconCatalog/Assets.car > "dist/$configuration/verification.json"
-cp xtool/ErosNative.ipa "dist/$configuration/ErosNative-unsigned.ipa"
-sha256sum "dist/$configuration/ErosNative-unsigned.ipa" > "dist/$configuration/SHA256SUMS"
-cat "dist/$configuration/verification.json"
+case "$configuration" in
+    debug) variant=Debug ;;
+    release) variant=Release ;;
+    *) echo 'Usage: build.sh [debug|release]' >&2; exit 64 ;;
+esac
+bash scripts/doctor.sh
+build_ehako_product "$variant" iOS
 
-manifest_args=()
-if [[ -n "${2:-}" ]]; then manifest_args=(--snapshot-manifest "$2"); fi
-python3 scripts/write-build-manifest.py "$configuration" "${manifest_args[@]}"
-python3 scripts/audit-distribution.py "dist/$configuration/ErosNative-unsigned.ipa" \
-    --build-manifest "dist/$configuration/build-manifest.json" > "dist/$configuration/distribution.json"
+out="dist/$configuration"
+mkdir -p "$out"
+stage=$(mktemp -d "$out/package.XXXXXX")
+trap 'rm -rf -- "$stage"' EXIT
+mkdir "$stage/Payload"
+ditto --norsrc "$app" "$stage/Payload/ErosNative.app"
+ipa=ErosNative-unsigned.ipa
+ditto -c -k --norsrc --keepParent "$stage/Payload" "$stage/$ipa"
+
+verify_args=(--require-file-sharing --expected-icon-catalog Resources/AppIconCatalog/Assets.car)
+if [[ "$variant" == Release ]]; then
+    verify_args+=(--dsym "$app.dSYM")
+fi
+python3 -B scripts/verify-ipa.py "$stage/$ipa" "${verify_args[@]}" > "$stage/verification.json"
+mv "$stage/$ipa" "$stage/verification.json" "$out/"
+if [[ "$variant" == Release ]]; then
+    ditto "$app.dSYM" "$out/ErosNative.app.dSYM"
+fi
+shasum -a 256 "$out/$ipa" > "$out/SHA256SUMS"
+cat "$out/verification.json"
+
+manifest_args=("$configuration")
+if [[ -n "${2:-}" ]]; then manifest_args+=(--snapshot-manifest "$2"); fi
+python3 -B scripts/write-build-manifest.py "${manifest_args[@]}"
+python3 -B scripts/audit-distribution.py "$out/$ipa" \
+    --build-manifest "$out/build-manifest.json" > "$out/distribution.json"

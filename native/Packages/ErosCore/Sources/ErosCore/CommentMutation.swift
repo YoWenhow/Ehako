@@ -113,7 +113,7 @@ public struct CommentWriteParser: Sendable {
     func api(_ doc: Document, request: GalleryRequest) throws -> CommentAPI {
         let script = try doc.select("script").array().filter { element in
             !element.parents().array().contains { $0.id()=="cdiv" }
-        }.map { try $0.data() }.joined(separator:"\n")
+        }.map { $0.data() }.joined(separator:"\n")
         guard let uidText = try HTMLParsing.capture(script,#"\bapiuid\s*=\s*([0-9]+)"#), let uid=Int64(uidText), uid>0,
               let key = try HTMLParsing.capture(script,#"\bapikey\s*=\s*["']([^"']{1,256})["']"#),
               let endpointText = try HTMLParsing.capture(script,#"\bapi_url\s*=\s*["']([^"']+)["']"#), let endpoint=URL(string:endpointText),

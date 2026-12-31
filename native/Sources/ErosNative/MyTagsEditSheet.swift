@@ -21,20 +21,22 @@ private struct MyTagsEditorLifecycle: ViewModifier {
     let model: MyTagsWriteModel
     let didSubmit: Bool
     let dismiss: DismissAction
+    let changed: Bool
+    @State private var exit = EditDismissal()
 
     func body(content: Content) -> some View {
         content
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button(model.busy ? "停止等待" : didSubmit ? "关闭" : "取消") {
-                        if model.busy { model.cancelWaiting() } else { dismiss() }
+                        if model.busy { model.cancelWaiting() } else { exit.request(ifChanged:changed) { dismiss() } }
                     }
                 }
             }
             .task { await model.load() }
             .watchMyTagsScope(model.validateScope) { dismiss() }
             .onDisappear { model.cancelWaiting() }
-            .interactiveDismissDisabled(model.busy)
+            .confirmEdits(exit, changed:changed, busy:model.busy) { dismiss() }
     }
 }
 
@@ -79,6 +81,15 @@ struct MyTagsEditSheet: View {
             _color = State(initialValue: properties.color)
             _weight = State(initialValue: String(properties.weight))
         }
+    }
+
+    private var changed: Bool {
+        if selection.mode.isRemoval { return false }
+        if didSubmit, let batch = model.batch, batch.steps.allSatisfy({ $0.state == .confirmed }) { return false }
+        if selection.mode == .batchEdit { return watchMode != -1 || hideMode != -1 || changeColor || changeWeight }
+        let initial = selection.entries.first.flatMap { try? MyTagsProperties(entry:$0) }
+        return original != "" || namespace != "artist" || watch != (initial?.watched ?? false) ||
+            hide != (initial?.hidden ?? false) || color != (initial?.color ?? "") || weight != String(initial?.weight ?? 10)
     }
 
     private var singleProperties: MyTagsProperties? {
@@ -157,7 +168,7 @@ struct MyTagsEditSheet: View {
                     }
                 }
             }
-            .modifier(MyTagsEditorLifecycle(model: model, didSubmit: didSubmit, dismiss: dismiss))
+            .modifier(MyTagsEditorLifecycle(model: model, didSubmit: didSubmit, dismiss: dismiss, changed: changed))
             .onChange(of: watch) { _, value in if value { hide = false } }
             .onChange(of: hide) { _, value in if value { watch = false } }
             .onChange(of: watchMode) { _, value in if value == 1 { hideMode = 0 } }
@@ -286,6 +297,15 @@ struct MyTagsSetEditSheet: View {
         }
     }
 
+    private var changed: Bool {
+        if model.setConfirmed { return false }
+        switch selection.mode {
+        case .create: return !name.isEmpty
+        case .rename: return name != selection.base.page.nameOfSelectedSet
+        case .setEnabled: return false
+        }
+    }
+
     private var action: MyTagsTagSetAction? {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         switch selection.mode {
@@ -306,7 +326,9 @@ struct MyTagsSetEditSheet: View {
                     if case .rename = selection.mode {
                         LabeledContent("当前标签集", value: selection.base.page.displayNameOfSelectedSet)
                     }
-                    TextField("标签集名称", text: $name).disabled(didSubmit)
+                    TextField("标签集名称", text: $name)
+                        .autocorrectionDisabled()
+                        .disabled(didSubmit)
                         .accessibilityIdentifier("my-tags.set.name")
                 case .setEnabled(let enabled):
                     Section {
@@ -336,7 +358,7 @@ struct MyTagsSetEditSheet: View {
                         .accessibilityIdentifier("my-tags.set.save")
                 }
             }
-            .modifier(MyTagsEditorLifecycle(model: model, didSubmit: didSubmit, dismiss: dismiss))
+            .modifier(MyTagsEditorLifecycle(model: model, didSubmit: didSubmit, dismiss: dismiss, changed: changed))
         }
         .presentationDetents([.medium, .large])
     }

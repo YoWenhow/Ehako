@@ -1018,7 +1018,7 @@ struct ArchiveOperationServiceTests {
         #expect(try await database.listItems(target: .folder(folder.id), account: account).first?.jobID == id)
         await gate.waitForFirstTransfer()
         let operation = try #require(try await store.operation(key: DownloadContentKey(account: account, gallery: summary.reference.key.galleryID, sourceKind: .archive, variant: .original)))
-        let session = try await sessions.current()
+        let session = await sessions.current()
         for state in [DownloadJobState.queued, .resolving, .downloading, .completed, .cancelled] {
             let actions = DownloadBatchCandidate.archiveActions(state: state, operation: operation, session: session, running: true)
             #expect(actions == (DownloadStateMachine.restartable(state) ? [.pause] : []))
@@ -1231,6 +1231,7 @@ struct ArchiveOperationServiceTests {
         let root = url.deletingLastPathComponent()
         defer { try? FileManager.default.removeItem(at: root) }
         let store = try ArchiveOperationStore(url: url)
+        defer { try? await store.checkpointAndClose() }
         let wire = F20CreateWire()
         let peer = F20Peer(ready: true)
         let sessions = MutableSessionProvider(SessionState(scope: scope, authentication: .authenticated))
@@ -1537,6 +1538,7 @@ extension ArchiveOperationServiceTests {
         let prepared = try await service.create(confirmed: offer, request: input)
         let summary = try GallerySummary(reference: input.reference, title: "Synthetic", pageCount: NonnegativeCount(55))
         let id = try await StorageDocuments.$observePublicationRead.withValue({ file in
+            let files = FileManager.default
             let read = reads.withLock { $0 += 1; return $0 }
             // Reach page 3 so a successful reread must include the earlier pages.
             guard read == 3 || (read == 6 && sample == .repeated) else { return }

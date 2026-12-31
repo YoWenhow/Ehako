@@ -3,12 +3,18 @@ import ErosCore
 import ErosServices
 
 enum ReaderRoute: Hashable {
-    case online(GalleryReference, PageIndex?, SessionScope, webtoonHint: Bool? = nil, prefersDownload: Bool = false)
+    enum OnlineTarget: Hashable {
+        case page(PageIndex)
+        case history
+        case detail(OnlineResumePolicy)
+    }
+
+    case online(GalleryReference, OnlineTarget, SessionScope, webtoonHint: Bool? = nil)
     case download(UUID, PageIndex?, SessionScope)
 
     var scope: SessionScope {
         switch self {
-        case .online(_, _, let scope, _, _), .download(_, _, let scope): scope
+        case .online(_, _, let scope, _), .download(_, _, let scope): scope
         }
     }
 }
@@ -36,23 +42,12 @@ struct ReaderPresentationView: View {
 
     @ViewBuilder var body: some View {
         switch route {
-        case let .online(reference, index, scope, webtoonHint, prefersDownload):
+        case let .online(reference, target, scope, webtoonHint):
             if model.canRequestNetwork, (context?.scope ?? model.state?.scope) == scope,
                let services = context?.services ?? model.services,
                let pipeline = context?.pipeline ?? model.readerPipeline {
-                if prefersDownload, model.canOpenLocalLibrary, let localScope = model.state?.scope,
-                   localScope.storage.accountID == scope.storage.accountID,
-                   let localServices = model.services, let coordinator = model.downloads {
-                    let local = ReaderVariantContext(coordinator: coordinator, database: localServices.database,
-                        sessions: localServices.sessions, scope: localScope, gallery: reference.key.galleryID)
-                    DetailReaderPresentation(local: local, index: index) {
-                        onlineReader(reference, index: index, scope: scope, webtoonHint: webtoonHint,
-                            services: services, pipeline: pipeline)
-                    }
-                } else {
-                    onlineReader(reference, index: index, scope: scope, webtoonHint: webtoonHint,
-                        services: services, pipeline: pipeline)
-                }
+                onlineReader(reference, target: target, scope: scope, webtoonHint: webtoonHint,
+                    services: services, pipeline: pipeline)
             } else {
                 unavailable
             }
@@ -67,15 +62,28 @@ struct ReaderPresentationView: View {
         }
     }
 
-    @ViewBuilder private func onlineReader(_ reference: GalleryReference, index: PageIndex?, scope: SessionScope,
+    @ViewBuilder private func onlineReader(_ reference: GalleryReference, target: ReaderRoute.OnlineTarget, scope: SessionScope,
                                             webtoonHint: Bool?, services: AppContainer, pipeline: ImagePipeline) -> some View {
         let previews = context?.previews ?? model.previews
-        if let index {
+        switch target {
+        case .page(let index):
             OnlineReaderView(services: services, pipeline: pipeline, previews: previews, reference: reference,
                 index: index, scope: scope, downloads: context == nil ? model.downloads : nil, webtoonHint: webtoonHint)
-        } else {
+        case .history:
             OnlineResumeView(services: services, pipeline: pipeline, previews: previews, reference: reference, scope: scope,
-                webtoonHint: webtoonHint)
+                webtoonHint: webtoonHint, policy: .required)
+        case .detail(let policy):
+            let online = OnlineResumeView(services: services, pipeline: pipeline, previews: previews, reference: reference,
+                scope: scope, webtoonHint: webtoonHint, policy: policy)
+            if model.canOpenLocalLibrary, let localScope = model.state?.scope,
+               localScope.storage.accountID == scope.storage.accountID,
+               let localServices = model.services, let coordinator = model.downloads {
+                let local = ReaderVariantContext(coordinator: coordinator, database: localServices.database,
+                    sessions: localServices.sessions, scope: localScope, gallery: reference.key.galleryID)
+                DetailReaderPresentation(local: local) { online }
+            } else {
+                online
+            }
         }
     }
 
@@ -92,7 +100,6 @@ private struct DetailReaderPresentation<Online: View>: View {
     }
 
     let local: ReaderVariantContext
-    let index: PageIndex?
     @ViewBuilder let online: () -> Online
     @State private var source = Source.checking
 
@@ -103,7 +110,7 @@ private struct DetailReaderPresentation<Online: View>: View {
                 ReaderPresentationStatus { ProgressView("正在查找本机下载…") }
             case .download(let id):
                 DownloadResumeView(id: id, coordinator: local.coordinator, database: local.database,
-                    sessions: local.sessions, scope: local.scope, requestedIndex: index)
+                    sessions: local.sessions, scope: local.scope, requestedIndex: nil)
             case .online:
                 online()
             }

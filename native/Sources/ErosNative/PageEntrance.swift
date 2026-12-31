@@ -73,11 +73,10 @@ private struct PageEntranceModifier: ViewModifier {
 
     func body(content: Content) -> some View {
         let eligible = cue != nil && !reduceMotion
-        let screen = UIScreen.main.bounds
         content.environment(\.pageEntranceOffset, eligible ? offset : 0)
             .onGeometryChange(for: Bool.self) { geometry in
                 guard eligible else { return false }
-                return geometry.isInPreviewViewport(fallback: screen)
+                return geometry.isInPreviewViewport()
             } action: { value in
                 visible = value
                 if value { enter() }

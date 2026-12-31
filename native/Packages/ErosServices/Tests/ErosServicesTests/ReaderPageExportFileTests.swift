@@ -13,11 +13,11 @@ private actor ExportLoadGate {
 }
 
 private final class ExportPreparationGate: Sendable {
-    let started = DispatchSemaphore(value: 0)
+    let started = Mutex(false)
     let resume = DispatchSemaphore(value: 0)
     let cancelled = Mutex(false)
     func format(_ data: Data) throws -> String {
-        started.signal()
+        started.withLock { $0 = true }
         guard resume.wait(timeout: .now() + 5) == .success else { throw AppError.cancelled }
         cancelled.withLock { $0 = Task.isCancelled }
         return "png"
@@ -79,7 +79,7 @@ private final class ExportPreparationGate: Sendable {
         }
         var started = false
         for _ in 0..<10_000 {
-            if gate.started.wait(timeout: .now()) == .success { started = true; break }
+            if gate.started.withLock({ $0 }) { started = true; break }
             await Task.yield()
         }
         task.cancel(); gate.resume.signal()

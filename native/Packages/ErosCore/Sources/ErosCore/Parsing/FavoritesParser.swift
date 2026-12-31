@@ -14,12 +14,42 @@ public struct FavoritePopup: Sendable, CustomStringConvertible, CustomDebugStrin
     public var debugDescription: String { description }
 }
 public protocol RemoteFavoritesRepository: FavoritesRepository {
+    func homepage(request: FavoritesListRequest) async throws -> (groups: [FavoriteGroup], page: PagedResult<GallerySummary>)
     func popup(request: GalleryRequest) async throws -> FavoritePopup
     func update(request: GalleryRequest, action: FavoriteUpdate) async throws -> FavoriteUpdateResult
 }
 
+public extension RemoteFavoritesRepository {
+    func homepage(request: FavoritesListRequest) async throws -> (groups: [FavoriteGroup], page: PagedResult<GallerySummary>) {
+        let groups = try await groups(scope: request.context.scope)
+        return (groups, try await list(request:request))
+    }
+}
+
+public struct FavoriteEditBaseline: Sendable {
+    public var selectedGroup: String?
+    public var initialGroupID: String
+    public var note: String
+    public init(_ form: FavoritePopup) {
+        selectedGroup = form.selectedGroup
+        initialGroupID = form.initialGroupID
+        note = form.note
+    }
+
+    public mutating func refresh(_ form: FavoritePopup, group: inout String?, note input: inout String) {
+        guard (selectedGroup == nil) == !form.isFavorite else { return }
+        if group == initialGroupID || group == form.selectedGroup {
+            initialGroupID = form.initialGroupID
+            selectedGroup = form.selectedGroup
+            group = initialGroupID
+        }
+        if input == note || input == form.note { note = form.note; input = form.note }
+    }
+}
+
 public enum FavoriteUpdate: Sendable {
     case edit(FavoriteAction)
+    case merge(FavoriteAction, baseline: FavoriteEditBaseline)
     case quickAdd(groupID: String?)
     case verify
 }
@@ -36,7 +66,7 @@ public enum FavoriteUpdateResult: Sendable {
         }
     }
 }
-public enum FavoriteWriteFailure: Error, Sendable { case pending, unconfirmed }
+public enum FavoriteWriteFailure: Error, Sendable { case pending, unconfirmed, conflict(FavoritePopup) }
 
 public struct FavoritesParser: Sendable {
     public let policy: ParsingPolicy

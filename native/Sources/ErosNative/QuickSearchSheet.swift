@@ -63,9 +63,9 @@ struct QuickSearchSheet: View {
                         .disabled(!canAdd || launching)
                 }
             }
-            .sheet(isPresented: $addingPreset) {
+            .navigationDestination(isPresented: $addingPreset) {
                 QuickSearchEditor(scope: scope, services: services, filters: initialFilters, isCurrent: isCurrent,
-                    preferences: preferences, onSaved: reload)
+                    preferences: preferences, closeSheet: { dismiss() }, onSaved: reload)
             }
             .confirmationDialog("修复快速搜索列表？", isPresented: $confirmingRepair, titleVisibility: .visible) {
                 Button("修复列表", role: .destructive, action: repair)
@@ -102,6 +102,16 @@ struct QuickSearchSheet: View {
     }
 
     private func presetRow(_ preset: QuickSearchPreset) -> some View {
+        HStack {
+            presetButton(preset)
+            if preset.bookmark(for: scope.storage.site) != nil {
+                Button("从最新开始", systemImage:"arrow.up.to.line") { run(preset.fromLatest) }
+                    .buttonStyle(.borderless).disabled(launching)
+            }
+        }
+    }
+
+    private func presetButton(_ preset: QuickSearchPreset) -> some View {
         Button {
             run(preset)
         } label: {
@@ -164,6 +174,9 @@ struct QuickSearchEditor: View {
     let isCurrent: @MainActor () -> Bool
     let preferences: QuickSearchPreferences
     let bookmark: QuickSearchBookmark?
+    private let closeSheet: (() -> Void)?
+    @State private var exit = EditDismissal()
+    private var changed: Bool { !saved && (terms != originalTerms || filters != originalFilters || (canSavePosition && savesPosition)) }
     private let originalTerms: String
     private let originalFilters: SearchFilterSelection
     @State private var savesPosition = false
@@ -180,7 +193,8 @@ struct QuickSearchEditor: View {
 
     init(scope: SessionScope, services: AppContainer, terms: String = "", filters: SearchFilterSelection,
          bookmark: QuickSearchBookmark? = nil, isCurrent: @escaping @MainActor () -> Bool, preferences: QuickSearchPreferences = QuickSearchPreferences(),
-         onSaved: @escaping @MainActor () -> Void = {}) {
+         closeSheet: (() -> Void)? = nil, onSaved: @escaping @MainActor () -> Void = {}) {
+        self.closeSheet = closeSheet
         self.scope = scope
         self.services = services
         self.isCurrent = isCurrent
@@ -194,7 +208,7 @@ struct QuickSearchEditor: View {
     }
 
     var body: some View {
-        NavigationStack {
+        Group {
             Form {
                 QuickSearchExpressionField(text: $terms, focused: $inputFocused, composing: $composing)
                 Section {
@@ -215,16 +229,21 @@ struct QuickSearchEditor: View {
             .navigationTitle("新增快速搜索")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
+                ToolbarItem(placement: .cancellationAction) { Button("取消") { exit.request(ifChanged:changed) { dismiss() } } }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("保存", action: save)
                         .disabled(saved || composing || (terms.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && filters.activeCount == 0))
                 }
             }
-            .sheet(item: $filterSheet) { context in
-                SearchFilterSheet(context: context, preferencesMessage: nil, purpose: .quickSearch) { draft, presentedScope in
-                    guard presentedScope == scope, isCurrent() else { throw AppError.scopeMismatch }
-                    filters = try SearchFilterSelection(draft: draft)
+            .navigationBarBackButtonHidden(changed)
+            .confirmEdits(exit, changed:changed, active:filterSheet == nil) { closeAll() }
+            .navigationDestination(isPresented: Binding(get: { filterSheet != nil }, set: { if !$0 { filterSheet = nil } })) {
+                if let context = filterSheet {
+                    SearchFilterSheet(context: context, preferencesMessage:nil, purpose:.quickSearch,
+                        parentChanged:changed, closeSheet:closeAll) { draft, presentedScope in
+                        guard presentedScope == scope, isCurrent() else { throw AppError.scopeMismatch }
+                        filters = try SearchFilterSelection(draft:draft)
+                    }
                 }
             }
             .alert("无法保存快速搜索", isPresented: $showingError) {
@@ -235,8 +254,13 @@ struct QuickSearchEditor: View {
         }
     }
 
+    private func closeAll() {
+        if let closeSheet { closeSheet() } else { dismiss() }
+    }
+
     private func editFilters() {
-        guard isCurrent(), let draft = try? SearchFilterDraft(query: filters.query(terms: "")) else { return }
+        guard !composing, isCurrent(), let draft = try? SearchFilterDraft(query: filters.query(terms: "")) else { return }
+        inputFocused = false
         filterSheet = SearchFilterSheetContext(scope: scope, draft: draft)
     }
 

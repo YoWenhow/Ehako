@@ -53,11 +53,11 @@ extension AppStartupTaskTests {
         XCTAssertEqual(prepares,1);XCTAssertEqual(loads,0)
     }
     func testOnlineRetryAndProfileSwitchingStillRespectStartupOwnership() async {
-        let startup=AppStartupTask();var failed=true,prepares=0,loads=0,switching=true
-        let context:@MainActor ()->LibraryStartupContext={LibraryStartupContext(initialized:true,permitsNetwork:true,preparationFailed:failed,profileSwitching:switching)}
+        let startup=AppStartupTask(),switching=TestValue(true);var failed=true,prepares=0,loads=0
+        let context:@MainActor ()->LibraryStartupContext={LibraryStartupContext(initialized:true,permitsNetwork:true,preparationFailed:failed,profileSwitching:switching.value)}
         await startup.runLibrary(context:context,prepare:{prepares+=1;failed=false},loadOnline:{loads+=1})
         XCTAssertEqual(prepares,0);XCTAssertEqual(loads,0)
-        switching=false
+        switching.value=false
         await startup.runLibrary(context:context,prepare:{prepares+=1;failed=false},loadOnline:{loads+=1})
         await startup.runLibrary(context:context,prepare:{prepares+=1},loadOnline:{loads+=1})
         XCTAssertEqual(prepares,1);XCTAssertEqual(loads,1);XCTAssertTrue(context().canRequestNetwork)

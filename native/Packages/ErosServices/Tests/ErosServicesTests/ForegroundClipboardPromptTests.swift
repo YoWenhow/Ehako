@@ -109,10 +109,10 @@ private struct FailingForegroundClock:ErosCore.Clock {
 
     func testQueuedReadRechecksPreferenceEvenBeforeTheSettingsObserverRuns() async {
         let provider = ForegroundProvider(link), model = ForegroundClipboardPrompt()
-        var enabled = true
-        model.phase(.active, provider: provider, isReadEnabled: { enabled }, allowsPresentation: { true })
+        let enabled = TestValue(true)
+        model.phase(.active, provider: provider, isReadEnabled: { enabled.value }, allowsPresentation: { true })
         XCTAssertTrue(model.checking)
-        enabled = false
+        enabled.value = false
         await until { !model.checking }
         XCTAssertEqual(provider.reads, 0)
         XCTAssertTrue(model.candidates.isEmpty)
@@ -155,12 +155,12 @@ private struct FailingForegroundClock:ErosCore.Clock {
     }
     func testReaderSuppressionStillReadsOnlyOnceAndDoesNotReappearOnExit() async {
         let provider=ForegroundProvider(link),model=ForegroundClipboardPrompt()
-        var reading=true
-        model.phase(.active,provider:provider,allowsPresentation:{!reading})
+        let reading = TestValue(true)
+        model.phase(.active,provider:provider,allowsPresentation:{!reading.value})
         await until{!model.checking}
         XCTAssertEqual(provider.reads,1);XCTAssertTrue(model.candidates.isEmpty)
-        reading=false
-        model.phase(.active,provider:provider,allowsPresentation:{!reading})
+        reading.value=false
+        model.phase(.active,provider:provider,allowsPresentation:{!reading.value})
         XCTAssertEqual(provider.reads,1);XCTAssertTrue(model.candidates.isEmpty)
     }
     func testBackgroundLateReadCannotReplaceNewForegroundSnapshot() async {

@@ -20,8 +20,11 @@ struct FavoritesView: View {
         case website(String?)
     }
 
-    init(services: AppContainer, scope: SessionScope, previews: PreviewImageLoader, websiteAvailable: Bool,
+    @Bindable private var searchNavigation: NativeSearchPage.Navigation
+    @FocusState private var searchFocused: Bool
+    init(searchNavigation: NativeSearchPage.Navigation, services: AppContainer, scope: SessionScope, previews: PreviewImageLoader, websiteAvailable: Bool,
          isCoveredByChild: @escaping @MainActor () -> Bool) {
+        self.searchNavigation = searchNavigation
         self.services = services
         self.scope = scope
         self.previews = previews
@@ -34,9 +37,15 @@ struct FavoritesView: View {
         content
             .navigationTitle("收藏夹")
             .navigationBarTitleDisplayMode(.inline)
-            .searchable(text: source == .local ? $localQuery : $websiteDraft,
+            .background(NativeSearchPage(navigation: searchNavigation))
+            .searchable(text: source == .local ? $localQuery : $websiteDraft, isPresented: $searchNavigation.searchPresented,
                         placement: .navigationBarDrawer(displayMode: .always), prompt: "搜索画廊标题")
+            .searchFocused($searchFocused)
+            .onChange(of: searchNavigation.searchPresented) { _, active in
+                if !active { searchFocused = false }
+            }
             .onSubmit(of: .search) {
+                searchFocused = false
                 guard source != .local, websiteAvailable else { return }
                 let phrase = websiteDraft.trimmingCharacters(in: .whitespacesAndNewlines)
                 websiteQuery = phrase.isEmpty ? nil : phrase
@@ -46,7 +55,8 @@ struct FavoritesView: View {
             }
             .toolbar { ToolbarItem(placement: .topBarTrailing) { sourceMenu } }
             .task(id: websiteAvailable) {
-                if websiteAvailable { await website.loadGroupsIfNeeded() }
+                if !websiteAvailable { website.invalidateWebsite() }
+                else if source == .local { await website.loadGroupsIfNeeded() }
             }
     }
 

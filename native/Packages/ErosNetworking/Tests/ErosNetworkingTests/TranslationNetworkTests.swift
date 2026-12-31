@@ -6,7 +6,7 @@ import XCTest
 import ErosCore
 @testable import ErosNetworking
 
-private final class TranslationProtocol:URLProtocol,@unchecked Sendable {
+private final class TranslationProtocol:URLProtocol {
     override class func canInit(with request:URLRequest)->Bool {true}
     override class func canonicalRequest(for request:URLRequest)->URLRequest {request}
     override func startLoading() {

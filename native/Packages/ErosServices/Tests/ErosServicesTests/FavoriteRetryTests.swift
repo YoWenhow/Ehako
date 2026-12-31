@@ -6,6 +6,8 @@ import ErosServices
 
 private actor RetryFavorites: RemoteFavoritesRepository {
     private var failNext = false
+    private var firstFailure: AppError?
+    func failFirst(_ error: AppError) { firstFailure = error }
     private var requests: [FavoritesListRequest] = []
     private let containsFavorites: Bool
     private let allowedGroups: Set<String>
@@ -79,6 +81,7 @@ private actor RetryFavorites: RemoteFavoritesRepository {
         XCTAssertTrue(allowedGroups.contains(request.groupID ?? ""))
         let cursor = request.cursor?.opaque.value
         requests.append(request)
+        if cursor == nil, let failure = firstFailure { firstFailure = nil; throw failure }
         if cursor != nil && failNext { failNext = false; throw AppError.transport(code: -1009) }
         guard containsFavorites else { return try PagedResult(items: [], context: request.context, next: nil) }
         let page = pages[cursor] ?? Page([cursor == nil ? 42 : 43], next: cursor == "A" ? "B" : "A")
@@ -192,6 +195,25 @@ struct FavoriteAutomaticPaginationTests {
 
 @MainActor final class FavoriteRetryTests: XCTestCase {
     let scope = SessionScope(storage: StorageScope(accountID: AccountID(UUID()), site: .eh), generation: 1)
+    func testFailedRefreshKeepsPagesButRetryStartsAtFirstAndRevocationClears() async {
+        let repo = RetryFavorites()
+        let model = RemoteFavoritesViewModel(repository:repo, scope:scope)
+        await model.refresh(group:"2")
+        await model.more()
+        let items = model.items
+        await repo.failFirst(.transport(code:-1009))
+        await model.refresh(group:"2")
+        XCTAssertEqual(model.items, items)
+        XCTAssertEqual(model.pagesLoaded, 2)
+        XCTAssertTrue(model.retryNeedsRefresh)
+        await model.retry()
+        let cursors = await repo.cursors()
+        XCTAssertEqual(cursors,[nil,"A",nil,nil])
+        XCTAssertEqual(model.pagesLoaded,1)
+        await repo.failFirst(.authenticationRequired)
+        await model.refresh(group:"2")
+        XCTAssertTrue(model.items.isEmpty)
+    }
     func testCursorCycleRecoversByRefreshingSameGroup() async throws {
         let repo = RetryFavorites()
         let target = RemoteFavoritesViewModel(repository: repo, scope: scope)

@@ -302,6 +302,13 @@ struct RemoteFavoriteEditorView: View {
     @State private var group: String?
     @State private var note = ""
     @State private var confirmRemove = false
+    @State private var baseline: FavoriteEditBaseline?
+    @State private var exit = EditDismissal()
+    private var changed: Bool {
+        guard let baseline else { return false }
+        return group != baseline.initialGroupID || note != baseline.note
+    }
+    private var validGroup: Bool { model.form?.groups.contains { $0.id == group } == true }
     @State private var actionTask: Task<Void, Never>?
     @Environment(\.dismiss) private var dismiss
 
@@ -317,6 +324,12 @@ struct RemoteFavoriteEditorView: View {
                 if let form = model.form, group != nil {
                     Section {
                         Text(form.isFavorite ? "已加入网站收藏" : "尚未加入网站收藏")
+                        if model.hasConflict || (baseline?.selectedGroup != nil && !form.isFavorite) {
+                            Text("网站当前分类为 " + (form.selectedGroupTitle ?? "未收藏"))
+                            Text("网站当前备注为 " + (form.note.isEmpty ? "空" : form.note)).textSelection(.enabled)
+                            Button("已核对，以网站当前值为基准继续编辑") { baseline = FavoriteEditBaseline(form) }
+                        }
+                        if !validGroup { Text("原分类已失效，请重新选择。").foregroundStyle(.red) }
                         Picker("收藏分类", selection: $group) {
                             ForEach(form.groups, id: \.id) { Label($0.title, systemImage: "folder").tag(Optional($0.id)) }
                         }
@@ -339,13 +352,13 @@ struct RemoteFavoriteEditorView: View {
             .navigationTitle("网站收藏")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) { Button("关闭") { dismiss() }.disabled(working) }
+                ToolbarItem(placement: .topBarLeading) { Button("关闭") { exit.request(ifChanged:changed) { dismiss() } }.disabled(working) }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("保存") { if let group { perform(.save(.add(groupID: group, note: note))) } }
-                        .disabled(group == nil || working || model.unconfirmed)
+                        .disabled(!validGroup || working || model.unconfirmed || (model.form?.isFavorite == true && !changed))
                 }
             }
-            .interactiveDismissDisabled(working)
+            .confirmEdits(exit, changed:changed, busy:working) { dismiss() }
             .alert("从网站收藏中移除此画廊？", isPresented: $confirmRemove) {
                 Button("移除网站收藏", role: .destructive) { perform(.save(.remove)) }
                 Button("取消", role: .cancel) {}
@@ -366,6 +379,7 @@ struct RemoteFavoriteEditorView: View {
     }
 
     private func syncDraft() {
+        baseline = model.form.map(FavoriteEditBaseline.init)
         group = model.form?.initialGroupID
         note = model.form?.note ?? ""
     }
@@ -378,9 +392,14 @@ struct RemoteFavoriteEditorView: View {
             case .refresh:
                 let loaded = await model.load()
                 guard !Task.isCancelled else { return }
-                if loaded { syncDraft() } else { group = nil }
+                if loaded, let form = model.form {
+                    if var original = baseline, changed {
+                        original.refresh(form, group:&group, note:&note)
+                        baseline = original
+                    } else { syncDraft() }
+                }
             case .save(let edit):
-                guard await model.save(edit), !Task.isCancelled else { return }
+                guard await model.save(edit, baseline:baseline), !Task.isCancelled else { return }
                 if case .add = edit { dismiss() } else { syncDraft() }
             }
         }

@@ -14,7 +14,7 @@ import ErosPersistence
     public private(set) var favorite: Bool?
     private var favoriteRead: UUID?
     private var savingFavorite = false
-    public var favoriteBusy: Bool { favoriteRead != nil || savingFavorite }
+    public var favoriteBusy: Bool { (favoriteRead != nil && favorite == nil) || savingFavorite }
     public private(set) var favoriteFailed = false
     public private(set) var pages: DownloadJobState?
     public private(set) var archives = ArchiveDownloadStatus()
@@ -38,7 +38,7 @@ import ErosPersistence
         guard !Task.isCancelled else { return }
         let ticket = UUID()
         progressRequest = ticket
-        progress = .loading
+        if progress == .failed { progress = .loading }
         let updates = await database.watchAccountProgress(galleryID: galleryID, account: scope.storage.accountID)
         for await _ in updates {
             guard !Task.isCancelled, ticket == progressRequest else { return }
@@ -46,7 +46,8 @@ import ErosPersistence
                 let value = try await database.accountProgress(galleryID: galleryID, account: scope.storage.accountID)
                 try await sessions.check(scope)
                 guard !Task.isCancelled, ticket == progressRequest else { return }
-                progress = value.map { .saved($0.index) } ?? .none
+                let updated: Progress = value.map { .saved($0.index) } ?? .none
+                if updated != progress { progress = updated }
             } catch {
                 guard !Task.isCancelled, ticket == progressRequest else { return }
                 progress = .failed
@@ -93,9 +94,9 @@ import ErosPersistence
             let value = try await database.hasAccountFavorite(galleryID: galleryID, account: scope.storage.accountID)
             try await sessions.check(scope)
             guard favoriteRead == request, !Task.isCancelled else { return }
-            favorite = value
+            if favorite != value { favorite = value }
         } catch {
-            guard favoriteRead == request else { return }
+            guard favoriteRead == request, !Task.isCancelled else { return }
             favorite = nil
             favoriteFailed = !Task.isCancelled
         }
@@ -103,10 +104,17 @@ import ErosPersistence
 
     public func setFavorite(_ summary: GallerySummary, saved: Bool) async {
         guard summary.reference.key.galleryID == galleryID, favorite == !saved, !favoriteBusy else { return }
+        let rechecking = favoriteRead != nil
+        favoriteRead = nil
         savingFavorite = true
         defer { savingFavorite = false }
         do {
             try await sessions.check(scope)
+            if rechecking {
+                let actual = try await database.hasAccountFavorite(galleryID:galleryID, account:scope.storage.accountID)
+                try await sessions.check(scope)
+                guard actual != saved else { favorite = actual; return }
+            }
             if saved {
                 try summary.reference.validate(scope: scope)
                 try await database.saveAccountFavorite(LocalFavorite(scope: scope.storage, summary: summary, savedAt: Date()))

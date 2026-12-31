@@ -33,13 +33,16 @@ private actor HistoryReadGate: SessionProvider {
     private var calls = 0
     private var held: CheckedContinuation<Void, Never>?
     private let holdAt: Int
-    init(_ scope: SessionScope, holdAt: Int = 2) {
+    private let failAt: Int?
+    init(_ scope: SessionScope, holdAt: Int = 2, failAt: Int? = nil) {
+        self.failAt = failAt
         state = SessionState(scope: scope, authentication: .authenticated)
         self.holdAt = holdAt
     }
     var waiting: Bool { held != nil }
     func current() async throws -> SessionState {
         calls += 1
+        if calls == failAt { throw AppError.storageFull }
         if calls == holdAt { await withCheckedContinuation { held = $0 } }
         return state
     }
@@ -190,6 +193,30 @@ private actor HistorySearchGate: SessionProvider {
         await watch.value
         XCTAssertEqual(model.metadataPass, pass)
         XCTAssertNil(model.error)
+    }
+
+    func testCommittedMutationWithFailedRefreshRetriesOnlyRead() async throws {
+        for clear in [false,true] {
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            try FileManager.default.createDirectory(at:root,withIntermediateDirectories:true)
+            defer { try? FileManager.default.removeItem(at:root) }
+            let db = try SQLiteDatabase(url:root.appendingPathComponent("history.sqlite"))
+            let scope = SessionScope(storage:StorageScope(accountID:AccountID(UUID()),site:.eh),generation:1)
+            try await seed(db,scope:scope.storage)
+            let gate = HistoryReadGate(scope,holdAt:0,failAt:3)
+            let model = HistoryViewModel(database:db,sessions:gate,scope:scope)
+            if clear { await model.clear() }
+            else { await model.remove(try GalleryID(42)) }
+            XCTAssertEqual(model.error,.storageFull)
+            XCTAssertEqual(model.committedChange,clear ? .cleared : .removed)
+            let empty = try await db.accountProgressList(account:scope.storage.accountID)
+            XCTAssertTrue(empty.isEmpty)
+            try await seed(db,scope:scope.storage,id:42,time:200,index:7)
+            await model.load()
+            XCTAssertNil(model.committedChange)
+            XCTAssertEqual(model.items.map(\.progress.index.value),[7])
+            await db.close()
+        }
     }
 
     func testHistoryResubscriptionDuringRemovalSeesLaterProgress() async throws {

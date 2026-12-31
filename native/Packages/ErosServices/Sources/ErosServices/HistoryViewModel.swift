@@ -36,11 +36,22 @@ public struct HistoryEntry: Identifiable, Equatable, Sendable {
         loading = false
         mayResolveTitles = false
         error = .staleSession
+        committedChange = nil
         list.reset()
     }
 
     public private(set) var loading = false
     public private(set) var changing = false
+    public enum Change { case removed, cleared }
+    public private(set) var committedChange: Change?
+    public var failureMessage: String {
+        if error == .staleSession { return "会话已变化，请返回后重新打开历史。" }
+        if let committedChange {
+            return committedChange == .removed ? "已删除，列表刷新失败。请重新读取。" : "已清空，列表刷新失败。请重新读取。"
+        }
+        if error == .parseMismatch { return "部分历史摘要无法读取，请重试。" }
+        return "历史读取或修改失败，请重试。"
+    }
     public private(set) var error: AppError?
     public let scope: SessionScope
     private let database: SQLiteDatabase
@@ -114,6 +125,7 @@ public struct HistoryEntry: Identifiable, Equatable, Sendable {
                 metadataFailures.removeAll()
                 list.replace(with: result)
                 hasLoaded = true
+                committedChange = nil
                 error = unreadableSummary ? .parseMismatch : nil
                 AppLog.shared.scheduleOperation(area: "history", phase: "load",
                     outcome: unreadableSummary ? .recovered(AppDiagnosticCode("HISTORY_SUMMARY_PARTIAL")) : .succeeded,
@@ -211,12 +223,14 @@ public struct HistoryEntry: Identifiable, Equatable, Sendable {
     public func clear() async { await mutate(id: nil) }
     private func mutate(id: GalleryID?) async {
         guard !changing else { return }; stopMetadata(); revision = UUID(); loading = false; changing = true; error = nil
+        committedChange = nil
         defer { changing = false }
         do {
             try await sessions.check(scope)
             if let id { try await database.removeAccountProgress(galleryID: id, account: scope.storage.accountID) }
             else { try await database.clearAccountProgress(account: scope.storage.accountID) }
             try await sessions.check(scope)
+            committedChange = id == nil ? .cleared : .removed
             list.replace(with: id.map { removed in items.filter { $0.id != removed } } ?? [])
             AppLog.shared.scheduleOperation(area: "history", phase: id == nil ? "clear" : "remove", outcome: .succeeded)
             await load()

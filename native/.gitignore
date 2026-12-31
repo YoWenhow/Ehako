@@ -1,8 +1,9 @@
 # Toolchains, local identities and generated output must never be committed.
 .build/
 .swiftpm/
-.xtool/
-/xtool/
+xcuserdata/
+DerivedData/
+*.xcuserstate
 build/
 dist/
 *.ipa
@@ -18,3 +19,5 @@ dist/
 Configuration/*.local.*
 logs/
 # Do not ignore Packages/: it is reserved for hand-written ErosCore packages.
+
+__pycache__/

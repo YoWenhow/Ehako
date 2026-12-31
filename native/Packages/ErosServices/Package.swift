@@ -5,6 +5,6 @@ let package = Package(name: "ErosServices", platforms: [.iOS("27.0")],
     dependencies: [.package(path: "../ErosCore"), .package(path: "../ErosNetworking"), .package(path: "../ErosPersistence"), .package(path: "../../Prototypes/F21ArchiveExtraction"), .package(path: "../../Vendor/ZIPFoundation")],
     targets: [
         .target(name: "ErosServices",dependencies: [.product(name: "ErosCore",package: "ErosCore"), .product(name: "ErosNetworking",package: "ErosNetworking"), .product(name: "ErosPersistence",package: "ErosPersistence"), .product(name: "F21ArchiveExtraction",package: "F21ArchiveExtraction"), .product(name: "ZIPFoundation",package: "ZIPFoundation")]),
-        .target(name: "ErosOfflineDemo",dependencies: ["ErosServices"],resources: [.copy("Resources")]),
+        .target(name: "ErosOfflineDemo",dependencies: ["ErosServices"],resources: [.process("Resources")]),
         .testTarget(name: "ErosServicesTests",dependencies: ["ErosServices","ErosOfflineDemo",.product(name: "F21ArchiveExtraction",package: "F21ArchiveExtraction"), .product(name: "ZIPFoundation",package: "ZIPFoundation")],resources: [.copy("Fixtures")])
     ])

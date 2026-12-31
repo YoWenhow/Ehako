@@ -115,6 +115,31 @@ extension DownloadTests {
         XCTAssertTrue(FileManager.default.fileExists(atPath:h.root.appendingPathComponent("Downloads/\(snapshot.job.id.uuidString)/1.img").path))
         await h.db.close()
     }
+    func testReceiptRejectsAJobDirectoryRedirectedBySymlink() async throws {
+        let h = try await make()
+        defer { try? FileManager.default.removeItem(at: h.root) }
+        let coordinator = h.coordinator()
+        _ = try await coordinator.enqueue(h.summary, scope: h.scope)
+        let jobs = try await coordinator.snapshots(scope: h.scope)
+        let snapshot = try XCTUnwrap(jobs.first)
+        let folder = h.root.appendingPathComponent("ReceiptRoot")
+        let outside = h.root.appendingPathComponent("OtherDirectory")
+        let files = FileManager.default
+        for url in [folder, outside] { try files.createDirectory(at: url, withIntermediateDirectories: true) }
+        try files.createSymbolicLink(at: folder.appendingPathComponent(snapshot.job.id.uuidString), withDestinationURL: outside)
+        let ticket = try BackgroundTransferTicket(jobID: snapshot.job.id, generation: snapshot.job.generation,
+                                                  index: PageIndex(0), storage: h.scope.storage)
+        let receiver = BackgroundReceiptReceiver(database: h.db, root: folder, validate: { _ in })
+        do {
+            _ = try await receiver.accept(ticket: ticket, bytes: Data("valid-0".utf8))
+            XCTFail("A redirected job directory must not receive a page")
+        } catch AppError.accessDenied {}
+        XCTAssertTrue(try files.contentsOfDirectory(atPath: outside.path).isEmpty)
+        let unchanged = try await h.db.download(jobID: snapshot.job.id, scope: h.scope.storage)
+        XCTAssertEqual(unchanged, snapshot)
+        await h.db.close()
+    }
+
     func testConcurrentReceiptsMergePagesAndDoNotChangeFoldersOrOrderingPreferences() async throws {
         let h=try await make();defer{try? FileManager.default.removeItem(at:h.root)}
         let folder=try await h.db.createFolder(name:DownloadFolderName("Synthetic Folder"),account:h.scope.storage.accountID)

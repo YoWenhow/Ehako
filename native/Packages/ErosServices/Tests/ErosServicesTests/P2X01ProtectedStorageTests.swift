@@ -120,7 +120,7 @@ import ErosCore
 
         let reopened = try await LibraryStorage.open(layout: layout, resuming: true, validateImage: MigrationFixture.validator)
         #expect(try Data(contentsOf: note) == contents)
-        #expect(reopened.layout.downloads == layout.downloads)
+        #expect(reopened.layout.downloads.path == layout.downloads.path)
         try await reopened.closeForMaintenance()
     }
 
@@ -162,10 +162,12 @@ import ErosCore
 
         let before = try MigrationFixture.files(in: root)
         let policies = try selected.backupPolicies()
-        let byPath = Dictionary(uniqueKeysWithValues: policies.map { ($0.key.path, $0.value) })
-        #expect(Set(byPath.keys) == Set((excluded + included).map(\.path)))
-        for directory in excluded { #expect(byPath[directory.path] == .excluded) }
-        for directory in included { #expect(byPath[directory.path] == .included) }
+        // The macOS temp folder can be addressed through either /var or /private/var.
+        func canonical(_ url: URL) -> String { url.resolvingSymlinksInPath().path }
+        let byPath = Dictionary(uniqueKeysWithValues: policies.map { (canonical($0.key), $0.value) })
+        #expect(Set(byPath.keys) == Set((excluded + included).map(canonical)))
+        for directory in excluded { #expect(byPath[canonical(directory)] == .excluded) }
+        for directory in included { #expect(byPath[canonical(directory)] == .included) }
 
         #if os(iOS)
         for directory in included { try StorageBackupPolicy.excluded.apply(toDirectory: directory) }

@@ -2,6 +2,16 @@
 
 Ehako 原名 Eros Native，是面向 iPhone 的 Eros FE 原生客户端，使用 SwiftUI 和 UIKit。支持画廊浏览与搜索、阅读与续读、收藏、下载和离线阅读。
 
+## 1.42 (Build452)
+
+- 修复从下载列表返回后搜索框或键盘残留的问题。取消侧滑返回时保留查询，快速搜索的编辑和筛选也可以在同一弹窗内完成。
+- 减少从后台回到画廊详情时的重复刷新。网站收藏刷新失败时保留当前列表和位置，方便重试。
+- 修复首次打开画廊时可能无法进入阅读的问题。动图跟随系统自动播放设置，已取得的图片在临时缓存写入失败时仍可阅读。
+- 改进评论草稿和网站收藏的编辑保护。删除单条阅读历史前会先确认，清空搜索历史时也会清理当前账号两站的旧记录。
+- 优化长文件夹名称和大字号下的下载选项。调整登录菜单、详情标签、评论和下载行内按钮的点按范围。
+
+[下载 Build452 和 SHA256SUMS](https://github.com/YoWenhow/Ehako/releases/tag/build452)
+
 ## 1.30 (Build428)
 
 - 下载搜索时保留顶部操作，可以直接选择和批量处理匹配的下载，包括屏幕外的结果。确认删除前会复核任务是否已移出当前范围。
@@ -50,14 +60,15 @@ https://raw.githubusercontent.com/YoWenhow/Ehako/main/native/Distribution/source
 
 ## 从源码构建
 
-构建环境使用 Swift 6.4.2、xtool 1.24.0 和 xtool 配置的 iOS 27.1 SDK。固定版本和发行文件校验值见 [工具链配置](native/Configuration/toolchain-lock.json)。在准备好工具链的 Linux 或 WSL 环境中，从仓库根目录执行以下命令。
+在 Apple 芯片 Mac 上使用 Xcode 27.3（27C47）和 iOS 27.3 SDK。打开 [Ehako.xcodeproj](native/Ehako.xcodeproj)，选择共享方案 `Ehako` 在 iPhone 模拟器上运行。选择 `EhakoPackages` 可以运行 Swift 包测试。版本见[工具链配置](native/Configuration/toolchain-lock.json)。
 
-    cd native
-    bash scripts/build.sh release
+从仓库根目录执行以下命令，构建并校验未签名 IPA。需要 Python 3.11 或更高版本。
 
-未签名产物位于 native/dist/release/ErosNative-unsigned.ipa。在 native 目录运行以下命令可执行 Linux 包测试。
+    bash native/scripts/build.sh release
 
-    bash scripts/test-linux.sh core persistence networking services session
+产物位于 `native/dist/release/ErosNative-unsigned.ipa`。Swift 包也可以在 Mac 或 Linux 上单独测试。
+
+    bash native/scripts/test-linux.sh core persistence networking services session f21
 
 ## 许可证
 

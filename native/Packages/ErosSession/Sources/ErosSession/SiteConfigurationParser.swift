@@ -234,7 +234,7 @@ enum SiteConfigurationParser {
         let multiline = tag == "textarea"
         let value = try multiline ? element.text(trimAndNormaliseWhitespace: false) : element.attr("value")
         if type == "hidden" {
-            let isCategory = try (value == "0" || value == "1") && isDefaultCategoryControl(element, name: name)
+            let isCategory = (value == "0" || value == "1") && isDefaultCategoryControl(element, name: name)
             return SiteConfigurationControl(name: name, kind: isCategory ? .defaultCategory : .fixed,
                 enabled: enabled, options: [], values: enabled ? [value] : [], displayValues: [value])
         }
@@ -245,14 +245,14 @@ enum SiteConfigurationParser {
             displayValues: [value], placeholder: try element.hasAttr("placeholder") ? element.attr("placeholder") : nil)
     }
 
-    private static func isDefaultCategoryControl(_ element: Element, name: String) throws -> Bool {
+    private static func isDefaultCategoryControl(_ element: Element, name: String) -> Bool {
         guard SiteConfigurationLabels.defaultCategories[name] != nil, element.tagName() == "input",
-              let parent = element.parent(), try element.id() == name,
-              try element.parents().array().contains(where: { try $0.id() == "catsel" }) else { return false }
+              let parent = element.parent(), element.id() == name,
+              element.parents().array().contains(where: { $0.id() == "catsel" }) else { return false }
 
         // The site uses a clickable sibling to edit this hidden form value.
-        return try parent.children().array().contains {
-            try $0.tagName() == "div" && $0.id() == "\(name)_div" && $0.hasAttr("onclick")
+        return parent.children().array().contains {
+            $0.tagName() == "div" && $0.id() == "\(name)_div" && $0.hasAttr("onclick")
         }
     }
 

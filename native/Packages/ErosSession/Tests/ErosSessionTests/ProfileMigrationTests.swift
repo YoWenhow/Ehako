@@ -12,7 +12,7 @@ private final class ProfileTestStore:CredentialStore,@unchecked Sendable {
     func load() throws->Data? {lock.lock();defer{lock.unlock()};if failLoad{throw CredentialStoreError.keychain(-1)};return data}
     func save(_ value:Data) throws {lock.lock();defer{lock.unlock()};if failSave{throw CredentialStoreError.keychain(-1)};data=corruptWrite ? Data("corrupt".utf8) : value;if afterWrite{throw CredentialStoreError.keychain(-1)}}
 }
-private struct LegacyProfileArchive:Codable {
+private struct LegacyProfileArchive:Encodable {
     let version=1
     var generation:UInt64=7
     var site:Site = .ex

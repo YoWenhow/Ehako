@@ -3,14 +3,20 @@ import hashlib
 import os
 from pathlib import Path
 
+PROJECT_LOCK = "Ehako.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved"
+SCHEMES = "Ehako.xcodeproj/xcshareddata/xcschemes"
 INPUTS = (
-    "Package.swift", "Package.resolved", "xtool.yml", "Configuration/Info.plist",
+    "Ehako.xcodeproj/project.pbxproj", f"{SCHEMES}/Ehako.xcscheme", f"{SCHEMES}/EhakoPackages.xcscheme",
+    PROJECT_LOCK, "UITests", "Configuration/Info.plist",
     "Configuration/toolchain-lock.json", "Sources", "Resources", "Packages", "scripts",
     "Prototypes/F21ArchiveExtraction", "Vendor/ZIPFoundation",
 )
 # These are production dependencies reached through ErosServices. A tree made
 # by an older freezer can be missing the entire package it is asked to attest.
 REQUIRED = (
+    "Packages/ErosCore/Package.resolved", "Packages/ErosNetworking/Package.resolved",
+    "Packages/ErosPersistence/Package.resolved", "Packages/ErosServices/Package.resolved",
+    "Packages/ErosSession/Package.resolved",
     "Prototypes/F21ArchiveExtraction/Package.swift",
     "Prototypes/F21ArchiveExtraction/Sources/F21ArchiveExtraction/ArchiveExtractor.swift",
     "Prototypes/F21ArchiveExtraction/Sources/F21ArchiveExtraction/ArchivePagePlanner.swift",
@@ -18,7 +24,7 @@ REQUIRED = (
     "Vendor/ZIPFoundation/Sources/CZLib/module.modulemap",
     "Vendor/ZIPFoundation/Sources/ZIPFoundation/Resources/PrivacyInfo.xcprivacy",
 )
-IGNORED = {".build", ".swiftpm", ".git", "dist", "xtool", ".xtool", "__pycache__", "evidence", "logs"}
+IGNORED = {".build", ".swiftpm", ".git", "dist", ".DS_Store", "xcuserdata", "__pycache__", "evidence", "logs"}
 PRIVATE = {".p8", ".p12", ".mobileprovision", ".key", ".ipa", ".xip", ".cer"}
 
 

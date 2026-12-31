@@ -17,12 +17,16 @@ struct OnlineHistoryView: View {
     @State private var query = ""
     private struct Search: Equatable { let text: String; let revision: UUID }
     @State private var confirmClear = false
+    @State private var removing: GalleryID?
     @Environment(\.scenePhase) private var phase
     @Environment(\.isReaderPresented) private var readerPresented
     @Environment(\.galleryDownloadListsActive) private var tabActive
     @ObservedObject private var privacy = PrivacyController.shared
     @Environment(\.galleryTitleNetwork) private var titleNetwork
-    init(services: AppContainer, scope: SessionScope, previews: PreviewImageLoader) {
+    @Bindable private var searchNavigation: NativeSearchPage.Navigation
+    @FocusState private var searchFocused: Bool
+    init(searchNavigation: NativeSearchPage.Navigation, services: AppContainer, scope: SessionScope, previews: PreviewImageLoader) {
+        self.searchNavigation = searchNavigation
         self.previews = previews
         downloadLibrary = services.downloadLibrary
         _history = State(initialValue: HistoryViewModel(database: services.database, sessions: services.sessions,
@@ -49,9 +53,9 @@ struct OnlineHistoryView: View {
             if galleryDownloads.isUnavailable(scope: history.scope) {
                 GalleryDownloadStatusUnavailable(retry: galleryDownloads.retry).background(NativeMainScrollAnchor())
             }
-            if let error = history.error {
+            if history.error != nil {
                 Section {
-                    Text(error == .staleSession ? "会话已变化，请返回后重新打开历史。" : "历史读取或修改失败，记录未清空，请重试。").background(NativeMainScrollAnchor())
+                    Text(history.failureMessage).background(NativeMainScrollAnchor())
                     Button {
                         Task { await history.load() }
                     } label: {
@@ -72,8 +76,8 @@ struct OnlineHistoryView: View {
                         let showDetail = {
                             openGallery(GalleryDetailRoute(reference: reference, scope: scope, source: source, summary: entry.summary))
                         }
-                        let resume = { openReader(.online(reference, nil, scope, webtoonHint: entry.summary.knownWebtoon)) }
-                        let remove: () -> Void = { Task { await history.remove(entry.id) } }
+                        let resume = { openReader(.online(reference, .history, scope, webtoonHint: entry.summary.knownWebtoon)) }
+                        let remove: () -> Void = { removing = entry.id }
                         GalleryMosaicTile(summary: entry.summary, scope: scope, previews: previews, style: style,
                             source: source, downloadStatus: rowStatuses[entry.id],
                             accessibilityDetails: progressDescription(entry), loadsMissingTitles: false,
@@ -105,7 +109,7 @@ struct OnlineHistoryView: View {
                             previews: previews, scope: history.scope,
                             downloadStatus: rowStatuses[entry.summary.reference.key.galleryID],
                             detailSource: source, openCover: showDetail,
-                            openReader: { openReader(.online(entry.summary.reference, nil, scope, webtoonHint: entry.summary.knownWebtoon)) })
+                            openReader: { openReader(.online(entry.summary.reference, .history, scope, webtoonHint: entry.summary.knownWebtoon)) })
                         HStack {
                             Text(progressDescription(entry))
                             Spacer()
@@ -117,7 +121,7 @@ struct OnlineHistoryView: View {
                     .id(entry.summary.reference.key)
                     .background {
                         // Same background action pattern as downloads: gaps and progress continue reading.
-                        Button { openReader(.online(entry.summary.reference, nil, scope, webtoonHint: entry.summary.knownWebtoon)) } label: {
+                        Button { openReader(.online(entry.summary.reference, .history, scope, webtoonHint: entry.summary.knownWebtoon)) } label: {
                             Color.clear.contentShape(Rectangle())
                         }.buttonStyle(.plain).accessibilityHidden(true)
                     }
@@ -125,12 +129,12 @@ struct OnlineHistoryView: View {
                     .listRowSeparator(.hidden).listRowBackground(Color.clear)
                     .task(id: history.metadataPass) { history.requestMetadata(entry.id) }
                     .onDisappear { history.cancelQueuedMetadata(entry.id) }
-                    .swipeActions {
-                        Button("删除", role: .destructive) { Task { await history.remove(entry.id) } }
+                    .swipeActions(allowsFullSwipe: false) {
+                        Button("删除", role: .destructive) { removing = entry.id }
                     }
                     .contextMenu {
                         Button("查看详情", systemImage: "info.circle", action: showDetail)
-                        Button("删除历史", systemImage: "trash", role: .destructive) { Task { await history.remove(entry.id) } }
+                        Button("删除历史", systemImage: "trash", role: .destructive) { removing = entry.id }
                     }
                 }
             }
@@ -161,7 +165,13 @@ struct OnlineHistoryView: View {
         .observeGalleryDownloads(galleryDownloads, repository: downloadLibrary, scope: history.scope,
             galleryIDs: projection.galleryIDs)
         .task(id: history.scope.storage.accountID) { await rules.load(history.scope.storage.accountID) }
-        .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .automatic), prompt: "标题、作者或标签")
+        .background(NativeSearchPage(navigation: searchNavigation))
+        .searchable(text: $query, isPresented: $searchNavigation.searchPresented, placement: .navigationBarDrawer(displayMode: .automatic), prompt: "标题、作者或标签")
+        .searchFocused($searchFocused)
+        .onSubmit(of: .search) { searchFocused = false }
+        .onChange(of: searchNavigation.searchPresented) { _, active in
+            if !active { searchFocused = false }
+        }
         .task(id: Search(text: term, revision: history.searchRevision)) {
             await history.search(term, delay: .milliseconds(140))
         }
@@ -172,10 +182,21 @@ struct OnlineHistoryView: View {
                     .disabled(history.items.isEmpty || history.changing || history.loading)
             }
         }
+        .alert("删除这本书的阅读历史？", isPresented: Binding(
+            get: { removing != nil }, set: { if !$0 { removing = nil } }
+        ), presenting: removing) { id in
+            Button("删除历史", role: .destructive) {
+                guard history.items.contains(where: { $0.id == id }) else { return }
+                Task { await history.remove(id) }
+            }
+            Button("取消", role: .cancel) {}
+        } message: { _ in
+            Text("将移除当前账号在 EH 和 EX 的这本书的阅读历史和续读进度。阅读分析将保留。")
+        }
         .alert("清空当前账号的全部阅读历史？", isPresented: $confirmClear) {
             Button("清空阅读历史", role: .destructive) { Task { await history.clear() } }
             Button("取消", role: .cancel) {}
-        } message: { Text("将清空此账号在 EH 和 EX 的阅读历史与续读进度。") }
+        } message: { Text("将清空此账号在 EH 和 EX 的阅读历史与续读进度。阅读分析将保留。") }
         .task(id: observeHistory) {
             guard !Task.isCancelled else { return }
             guard observeHistory else { history.stopMetadata(); return }
@@ -226,13 +247,15 @@ struct OnlineResumeView: View {
     let reference: GalleryReference
     let scope: SessionScope
     let webtoonHint: Bool?
-    @State private var saved: ReadingProgress?
+    let policy: OnlineResumePolicy
+    @State private var start: (index: PageIndex, progress: ReadingProgress?)?
     @State private var failed = false
     @State private var retry = 0
     var body: some View {
         Group {
-            if let saved {
-                OnlineReaderView(services: services, pipeline: pipeline, previews: previews, reference: reference, index: saved.index, scope: scope, resume: saved, webtoonHint: webtoonHint)
+            if let start {
+                OnlineReaderView(services: services, pipeline: pipeline, previews: previews, reference: reference,
+                    index: start.index, scope: scope, resume: start.progress, webtoonHint: webtoonHint)
             } else {
                 ReaderPresentationStatus {
                     if failed {
@@ -243,14 +266,16 @@ struct OnlineResumeView: View {
                 }
             }
         }.task(id: retry) {
+            guard start == nil else { return }
             failed = false
             do {
-                guard try await services.sessions.current().scope == scope else { throw AppError.staleSession }
-                let value = try await services.history.load(galleryID: reference.key.galleryID, scope: scope.storage)
+                let value = try await policy.load(galleryID: reference.key.galleryID, scope: scope,
+                    history: services.history, sessions: services.sessions)
                 try Task.checkCancellation()
-                guard try await services.sessions.current().scope == scope, let value else { throw AppError.notFound }
-                saved = value
-            } catch is CancellationError {} catch { failed = true }
+                start = value
+            } catch is CancellationError {} catch {
+                if !Task.isCancelled { failed = true }
+            }
         }
     }
 }

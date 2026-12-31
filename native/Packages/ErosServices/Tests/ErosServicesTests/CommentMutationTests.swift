@@ -133,6 +133,59 @@ private actor CommentWire: HTTPTransport {
             try? FileManager.default.removeItem(at:c.root)
         }
     }
+    func testStalePageVoteNeverReplacesNewerDraft() async throws {
+        for reply in [CommentReply(body: #"{"comment_id":42,"comment_score":11,"comment_vote":1}"#),
+                      CommentReply(body: #"{"error":"refused"}"#), CommentReply(body:"", error:-1001)] {
+            let c = try context([CommentReply(body:html()), reply, CommentReply(body:html())])
+            defer { try? FileManager.default.removeItem(at:c.root) }
+            _ = try await c.store.save(text:"old", request:c.request)
+            let a = CommentMutationModel(request:c.request, service:c.service, store:c.store, sessions:c.sessions, page:nil)
+            await a.load()
+            _ = try await c.store.save(text:"new", request:c.request)
+            await a.vote(id:"42", direction:.up)
+            let reopened = try await c.store.load(request:c.request)
+            XCTAssertEqual(reopened.body, "new")
+            let posts = await c.wire.requests.filter { $0.method == .post }.count
+            XCTAssertEqual(posts, 1)
+        }
+    }
+
+    func testVoteWithUnsavedChangesCannotRebaseOverAnotherEditor() async throws {
+        let c = try context([CommentReply(body:html()),CommentReply(body:#"{"error":"refused"}"#)])
+        defer { try? FileManager.default.removeItem(at:c.root) }
+        let model = CommentMutationModel(request:c.request,service:c.service,store:c.store,sessions:c.sessions,page:nil)
+        await model.load()
+        model.text = "uncommitted"
+        _ = try await c.store.save(text:"changed",request:c.request)
+        await model.vote(id:"42",direction:.up)
+        XCTAssertTrue(model.conflict)
+        XCTAssertEqual(model.text,"uncommitted")
+        let saved = await model.save()
+        XCTAssertFalse(saved)
+        await model.reloadConflict()
+        XCTAssertFalse(model.conflict)
+        XCTAssertEqual(model.text,"changed")
+    }
+
+    func testStaleSaveDiscardAndPostPreserveInputAndOtherDraft() async throws {
+        let c = try context([])
+        defer { try? FileManager.default.removeItem(at:c.root) }
+        let model = CommentMutationModel(request:c.request, service:c.service, store:c.store, sessions:c.sessions, page:nil)
+        await model.load()
+        model.text = "local"
+        _ = try await c.store.save(text:"other", request:c.request)
+        let saved = await model.save()
+        let discarded = await model.discard()
+        await model.post()
+        let stored = try await c.store.load(request:c.request)
+        let requests = await c.wire.requests
+        XCTAssertFalse(saved)
+        XCTAssertFalse(discarded)
+        XCTAssertEqual(model.text, "local")
+        XCTAssertEqual(stored.body, "other")
+        XCTAssertTrue(requests.isEmpty)
+    }
+
     func testVoteBusinessRefusal200KeepsExistingScoreAndDraft() async throws {
         let initial=html()
         let c=try context([CommentReply(body:initial),CommentReply(body:"{\"error\":\"synthetic refusal\"}")])

@@ -16,7 +16,10 @@ public actor GalleryInteractionStore {
         let owner=root.appendingPathComponent(request.scope.storage.accountID.value.uuidString)
         let site=owner.appendingPathComponent(request.scope.storage.site.rawValue)
         let url=site.appendingPathComponent(String(request.reference.key.galleryID.value)+".json")
-        guard [root,owner,site,url].allSatisfy({$0.resolvingSymlinksInPath()==$0}) else { throw AppError.accessDenied };return url
+        guard [root, owner, site, url].allSatisfy({ $0.resolvingSymlinksInPath().path == $0.path }) else {
+            throw AppError.accessDenied
+        }
+        return url
     }
     private func write(_ value: GalleryInteractionRecord,request: GalleryRequest) throws {
         try storageLease?.admit()
@@ -43,6 +46,16 @@ public actor GalleryInteractionStore {
         let record=GalleryInteractionRecord(action:action,generation:request.scope.generation)
         try write(record,request:request);active.insert(record.id);return record
     }
+    func recordIntent(_ intent: GalleryTagIntent, id: UUID, request: GalleryRequest) async throws -> GalleryInteractionRecord {
+        try await check(request)
+        try Task.checkCancellation()
+        guard active.contains(id), var value = try read(request), value.id == id,
+              value.state == .submitting else { throw AppError.staleSession }
+        value.tagIntent = intent
+        try write(value, request:request)
+        return value
+    }
+
     public func finish(_ record: GalleryInteractionRecord,state: CommentMutationState,request: GalleryRequest) async throws -> GalleryInteractionRecord {
         defer { active.remove(record.id) };try await check(request)
         guard var value=try read(request),value.id==record.id else { throw AppError.staleSession }

@@ -61,6 +61,8 @@ struct NativeReturnObserver: UIViewControllerRepresentable {
             let wasInteractive = page.owner.view.isUserInteractionEnabled
             let currentTab = tabIndex
             let searchNavigation = self.searchNavigation
+            let departingSearch = page.owner.navigationItem.searchController
+            let wasEditing = departingSearch?.searchBar.searchTextField.isFirstResponder == true
             let decide: (UIViewControllerTransitionCoordinatorContext) -> Void = {
                 [weak navigation, weak searchNavigation, weak owner = page.owner, weak other] context in
                 guard let navigation else { return }
@@ -72,7 +74,7 @@ struct NativeReturnObserver: UIViewControllerRepresentable {
                 if destination === other {
                     if navigation.commitNativeReturn(ticket, tab: currentTab) {
                         if let owner {
-                            searchNavigation?.retireSearchPresentation(on: owner)
+                            searchNavigation?.retireSearchPresentation(on: owner, original: departingSearch)
                         }
                         owner?.view.isUserInteractionEnabled = false
                     }
@@ -85,8 +87,38 @@ struct NativeReturnObserver: UIViewControllerRepresentable {
             // cancelled pop. Compare the actual destination in both directions.
             transition.notifyWhenInteractionChanges(decide)
             if from === page.owner && !transition.initiallyInteractive { decide(transition) }
+            let source = page.owner
+            let stack = page.navigation
             transition.animate(alongsideTransition: nil) { [weak owner = page.owner] context in
                 decide(context)
+                // The native binding may already have accepted the path change. Finish the
+                // original field even if SwiftUI has since removed its navigation item.
+                if context.viewController(forKey: context.isCancelled ? .from : .to) === other,
+                   !stack.viewControllers.contains(where:{ $0 === source }) {
+                    if let departingSearch {
+                        // UIKit can restore focus even to a submitted search as completions unwind.
+                        // Recheck that the page is gone and no other page owns its field.
+                        DispatchQueue.main.async {
+                            guard !stack.viewControllers.contains(where: {
+                                $0 === source || $0.navigationItem.searchController === departingSearch
+                            }) else { return }
+                            searchNavigation?.retireSearchPresentation(on: source, original: departingSearch)
+                        }
+                    } else {
+                        searchNavigation?.retireSearchPresentation(on: source, original: departingSearch)
+                    }
+                } else if context.isCancelled, from === source, !wasEditing, let departingSearch {
+                    // UIKit can refocus a submitted search just after a cancelled pop.
+                    // Keep the query and only restore the original field's focus state.
+                    DispatchQueue.main.async {
+                        guard stack.topViewController === source,
+                              source.navigationItem.searchController === departingSearch else { return }
+                        let field = departingSearch.searchBar.searchTextField
+                        if field.window != nil, field.isFirstResponder, field.markedTextRange == nil {
+                            field.resignFirstResponder()
+                        }
+                    }
+                }
                 owner?.view.isUserInteractionEnabled = wasInteractive
             }
         }

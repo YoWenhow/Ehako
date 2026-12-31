@@ -142,17 +142,17 @@ struct LibraryListRefreshCycleTests {
         let surface = Surface()
         surface.atTop = false
         let cycle = LibraryListRefreshCycle()
-        var current = true
-        cycle.receive(.refresh, on: surface, isCurrent: { current }) { Issue.record("Obsolete request ran") }
-        current = false
+        let current = TestValue(true)
+        cycle.receive(.refresh, on: surface, isCurrent: { current.value }) { Issue.record("Obsolete request ran") }
+        current.value = false
         surface.arriveAtTop()
         #expect(cycle.phase == .idle)
         #expect(surface.events == [.top])
 
-        current = true
-        cycle.receive(.refresh, on: surface, isCurrent: { current }) { Issue.record("Obsolete reveal ran") }
+        current.value = true
+        cycle.receive(.refresh, on: surface, isCurrent: { current.value }) { Issue.record("Obsolete reveal ran") }
         let show = try #require(surface.revealed)
-        current = false
+        current.value = false
         show()
         while cycle.phase == .refreshing { await Task.yield() }
         #expect(surface.events == [.top, .show, .finish])

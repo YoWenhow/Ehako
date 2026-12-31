@@ -88,6 +88,7 @@ struct OnlineReaderView: View {
     @State private var landscape = false
     @State private var layout = PreferencesStore.shared.value.readerLayout
     @State private var spreadProgressFailed = false
+    @State private var failedVerticalPage: Int?
     private var spreadPolicy: SpreadLayoutPolicy? {
         try? SpreadLayoutPolicy(pageCount: model.count, readingMode: model.mode, preferences: layout,
             orientation: landscape ? .landscape : .portrait)
@@ -312,7 +313,10 @@ struct OnlineReaderView: View {
             applicationActive = true
             updateAutoBlockers(); updatePrefetchActivity()
         }
-        .onChange(of: model.mode) { _, _ in spreadProgressFailed = false }
+        .onChange(of: model.mode) { _, _ in
+            spreadProgressFailed = false
+            failedVerticalPage = nil
+        }
         .onChange(of: layout) { _, value in PreferencesStore.shared.value.readerLayout = value; spreadProgressFailed = false }
         .onChange(of: phase) { _, phase in
             updateAutoBlockers(); updatePrefetchActivity()
@@ -346,6 +350,7 @@ struct OnlineReaderView: View {
 
     private func advanceReaderPresentation() {
         recorder.pause()
+        failedVerticalPage = nil
         sourceRevision = UUID()
         prefetch.present(prefetchPresentation)
         previewRevision = UUID()
@@ -396,9 +401,21 @@ struct OnlineReaderView: View {
                     onSelect: { autoAdvance.pause(.manualNavigation); selected = $0 },
                     onTap: { withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) { controls.toggle() } },
                     onViewport: { reportPrefetchViewport($0, for: viewport) },
-                    onReadable: { recordVisible($0, for: viewport) })
+                    onReadable: { recordVisible($0, for: viewport) },
+                    onProgressFailure: { failedVerticalPage = $0 })
                     .id(sourceRevision)
                     .ignoresSafeArea(.container)
+                    .overlay(alignment: .top) {
+                        if failedVerticalPage == selected {
+                            Text("阅读进度保存失败，请重试")
+                                .font(.callout)
+                                .multilineTextAlignment(.center)
+                                .padding(.horizontal, 14).padding(.vertical, 9)
+                                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
+                                .padding(.horizontal, 16).padding(.top, recoveryTopInset + 8)
+                                .allowsHitTesting(false)
+                        }
+                    }
             } else if doublePage, let position = spreadPosition, let token = autoAdvance.token(for: presentationKey) {
                 SpreadReaderAdapter(model: model, memory: memory, position: position, retry: retry, active: viewportActive,
                     previewRevision: previewRevision, onViewport: { reportPrefetchViewport($0, for: viewport) },
@@ -467,8 +484,12 @@ struct OnlineReaderView: View {
                             .accessibleGlass(in: Capsule(), interactive: false)
                         Spacer()
                     }
-                    readerExportActions
-                    readerOptions
+                    HStack(spacing: 0) {
+                        readerExportActions
+                        readerOptions
+                    }.accessibleGlass(in: Capsule(), interactive: false)
+                    // Keep edge touches above the reader scroll view. Each menu still owns its 48 pt square.
+                    .contentShape(.interaction, Rectangle().inset(by: -12))
                 }.padding(.horizontal, 16).padding(.top, 6)
             }
     }
@@ -542,9 +563,9 @@ struct OnlineReaderView: View {
             Button(model.count == 0 ? "重试加载页面" : (offlineLoad == nil ? "重新下载本页" : "重新读取本页"),
                    systemImage: "arrow.clockwise", action: retryCurrentPage)
         } label: {
-            Image(systemName: "ellipsis").frame(width: 48, height: 48)
+            Image(systemName: "ellipsis").frame(width: 48, height: 48).contentShape(Rectangle())
         }
-        .buttonStyle(.plain).accessibleGlass(in: Circle()).accessibilityLabel("阅读选项")
+        .buttonStyle(.plain).accessibilityLabel("阅读选项")
     }
 
     @ViewBuilder private var readerBottomBar: some View {

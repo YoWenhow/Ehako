@@ -52,7 +52,7 @@ public enum GalleryInteractionAction: Codable, Equatable, Sendable {
     public var summary: String {
         switch self {
         case .rating(let value): return String(format:"评分 %.1f 星",value.stars)
-        case .tag(let value): return (value.direction==1 ? "标签赞成：" : "标签反对：")+value.canonical
+        case .tag(let value): return "标签操作，原方向待核对 · " + value.canonical
         }
     }
 }
@@ -75,12 +75,38 @@ public struct GalleryInteractionSnapshot: Codable, Equatable, Sendable {
             averageRating: receipt.averageRating, canAddTag: canAddTag, tags: tags)
     }
 }
+public enum GalleryTagIntent: String, Codable, Sendable {
+    case add, approve, oppose, withdrawApproval, withdrawOpposition
+    public var title: String {
+        switch self {
+        case .add: "添加并赞成标签"
+        case .approve: "标签赞成"
+        case .oppose: "标签反对"
+        case .withdrawApproval: "撤回赞成"
+        case .withdrawOpposition: "撤回反对"
+        }
+    }
+    public static func intent(for value: TagMutation, in snapshot: GalleryInteractionSnapshot) -> Self? {
+        guard let tag = snapshot.tags.first(where: { $0.id == value.canonical }) else {
+            return snapshot.canAddTag && value.direction == 1 ? .add : nil
+        }
+        guard let vote = tag.vote, vote != value.direction else { return nil }
+        if vote == 0 { return value.direction == 1 ? .approve : .oppose }
+        return vote == 1 ? .withdrawApproval : .withdrawOpposition
+    }
+}
+
 public struct GalleryInteractionRecord: Codable, Equatable, Sendable {
     public let id: UUID
     public let action: GalleryInteractionAction
     public let generation: UInt64
     public var state: CommentMutationState
     public var confirmedByUser: Bool
+    public var tagIntent: GalleryTagIntent?
+    public var summary: String {
+        guard case .tag(let tag) = action else { return action.summary }
+        return (tagIntent?.title ?? "标签操作，原方向待核对") + " · " + tag.canonical
+    }
     public init(id: UUID=UUID(),action: GalleryInteractionAction,generation: UInt64,state: CommentMutationState = .submitting) {
         self.id=id;self.action=action;self.generation=generation;self.state=state;confirmedByUser=false
     }

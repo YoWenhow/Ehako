@@ -42,15 +42,15 @@ public actor PreviewRasterDiskCache {
     }
     private func accountDirectory(_ account: AccountID) throws -> URL {
         let directory = root.appendingPathComponent(account.value.uuidString)
-        guard root.resolvingSymlinksInPath() == root, directory.resolvingSymlinksInPath() == directory
-        else { throw AppError.accessDenied }
+        guard root.resolvingSymlinksInPath().path == root.path,
+              directory.resolvingSymlinksInPath().path == directory.path else { throw AppError.accessDenied }
         return directory
     }
     private func file(_ key: PreviewRasterKey) throws -> URL {
         let directory = try accountDirectory(key.storage.accountID).appendingPathComponent(key.storage.site.rawValue)
         let target = directory.appendingPathComponent(key.filename)
-        guard directory.resolvingSymlinksInPath() == directory, target.resolvingSymlinksInPath() == target
-        else { throw AppError.accessDenied }
+        guard directory.resolvingSymlinksInPath().path == directory.path,
+              target.resolvingSymlinksInPath().path == target.path else { throw AppError.accessDenied }
         return target
     }
     private func check(_ key: PreviewRasterKey, scope: SessionScope) async throws {

@@ -31,9 +31,18 @@ private actor TranslationFetcher:TranslationDataFetcher {
     }
 }
 final class TranslationUpdateTests:XCTestCase,@unchecked Sendable {
+    private func makeStore(at root: URL) throws -> TranslationStore {
+        let store = try TranslationStore(url: root.appendingPathComponent("index.sqlite"))
+        addTeardownBlock {
+            try await store.checkpointAndClose()
+            try FileManager.default.removeItem(at: root)
+        }
+        return store
+    }
+
     private func setup() throws -> (URL,TranslationStore,TranslationFetcher,TranslationUpdateService) {
         let root=FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        let store=try TranslationStore(url:root.appendingPathComponent("index.sqlite"))
+        let store = try makeStore(at: root)
         let bytes = try fixtureData(name: "英语")
         let fetcher=TranslationFetcher(bytes),service=TranslationUpdateService(store:store,temporaryDirectory:root.appendingPathComponent("temporary"),fetcher:fetcher)
         return(root,store,fetcher,service)
@@ -51,8 +60,7 @@ final class TranslationUpdateTests:XCTestCase,@unchecked Sendable {
     }
 
     func testAutomaticUpdateOnlyDownloadsMissingOrChangedCatalog() async throws {
-        let (root, store, fetcher, service) = try setup()
-        defer { try? FileManager.default.removeItem(at: root) }
+        let (_, store, fetcher, service) = try setup()
 
         let first = try await service.updateIfNeeded()
         XCTAssertTrue(first)
@@ -75,8 +83,7 @@ final class TranslationUpdateTests:XCTestCase,@unchecked Sendable {
     }
 
     func testFailedAutomaticCheckKeepsInstalledCatalog() async throws {
-        let (root, store, fetcher, service) = try setup()
-        defer { try? FileManager.default.removeItem(at: root) }
+        let (_, store, fetcher, service) = try setup()
         _ = try await service.updateIfNeeded()
         let installed = try await store.installation()
         await fetcher.configure(fail: true)
@@ -91,7 +98,6 @@ final class TranslationUpdateTests:XCTestCase,@unchecked Sendable {
 
     func testAutomaticDownloadRejectsManualOverlapAndCanBeCancelled() async throws {
         let (root, store, fetcher, service) = try setup()
-        defer { try? FileManager.default.removeItem(at: root) }
         let original = try await service.check()
         try await service.install(original)
         await fetcher.setBytes(try fixtureData(name: "未发布的新词条"))
@@ -131,13 +137,13 @@ final class TranslationUpdateTests:XCTestCase,@unchecked Sendable {
     }
 
     func testCheckIsExplicitAndDoesNotInstall() async throws {
-        let(root,store,fetcher,service)=try setup();defer{try? FileManager.default.removeItem(at:root)}
+        let(_,store,fetcher,service)=try setup()
         let calls=await fetcher.requests;XCTAssertEqual(calls,0)
         let candidate=try await service.check();XCTAssertEqual(candidate.version,"v7.1.0")
         let installed=try await store.installation();XCTAssertNil(installed)
     }
     func testInstallOfflineLookupAndTemporaryCleanup() async throws {
-        let(root,store,fetcher,service)=try setup();defer{try? FileManager.default.removeItem(at:root)}
+        let(root,store,fetcher,service)=try setup()
         let candidate=try await service.check();try await service.install(candidate)
         await fetcher.configure(fail:true)
         let name=try await store.displayName(namespace:"language",original:"english");XCTAssertEqual(name,"英语")
@@ -145,20 +151,20 @@ final class TranslationUpdateTests:XCTestCase,@unchecked Sendable {
         XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath:root.appendingPathComponent("temporary").path).isEmpty)
     }
     func testFailedUpdateKeepsCurrentVersion() async throws {
-        let(root,store,fetcher,service)=try setup();defer{try? FileManager.default.removeItem(at:root)}
+        let(_,store,fetcher,service)=try setup()
         let candidate=try await service.check();try await service.install(candidate);await fetcher.configure(fail:true)
         do{try await service.install(candidate);XCTFail()}catch{}
         let installed=try await store.installation();XCTAssertEqual(installed?.hash,candidate.hash)
     }
     func testBadDigestNeverPublishes() async throws {
-        let(root,store,_,service)=try setup();defer{try? FileManager.default.removeItem(at:root)}
+        let(_,store,_,service)=try setup()
         let candidate=try await service.check()
         let invalid=try TranslationManifest(version:candidate.version,hash:String(repeating:"0",count:64),schemaVersion:7,byteCount:candidate.byteCount,sourceURL:candidate.sourceURL)
         do{try await service.install(invalid);XCTFail()}catch{}
         let installed=try await store.installation();XCTAssertNil(installed)
     }
     func testCancelInFlightAndRejectOverlappingOperations() async throws {
-        let(root,store,fetcher,service)=try setup();defer{try? FileManager.default.removeItem(at:root)}
+        let(root,store,fetcher,service)=try setup()
         let candidate=try await service.check();try await service.install(candidate);await fetcher.configure(delay:true)
         let before=await fetcher.requests
         let operation=Task{try await service.install(candidate)}
@@ -172,8 +178,7 @@ final class TranslationUpdateTests:XCTestCase,@unchecked Sendable {
     func testLivePublicUpdateWhenExplicitlyEnabled() async throws {
         guard ProcessInfo.processInfo.environment["F08B_LIVE_CHECK"]=="1" else {throw XCTSkip("Explicit public-network validation only")}
         let root=FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer{try? FileManager.default.removeItem(at:root)}
-        let store=try TranslationStore(url:root.appendingPathComponent("index.sqlite"))
+        let store = try makeStore(at: root)
         let service=TranslationUpdateService(store:store,temporaryDirectory:root.appendingPathComponent("temporary"))
         let candidate=try await service.check();try await service.install(candidate)
         let info=try await store.installation();XCTAssertEqual(info?.hash,candidate.hash)

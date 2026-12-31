@@ -66,6 +66,58 @@ import ErosPersistence
         func remove() { DownloadCBZ.evict(archive); try? FileManager.default.removeItem(at: root) }
     }
 
+    @Test func mixedLibrarySurvivesColdReopen() async throws {
+        let base = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: base, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: base) }
+        let paths = MigrationFixture.layout(in: base)
+        let layout = StorageLayout(applicationSupport: paths.applicationSupport, documents: paths.documents,
+            caches: paths.caches, temporary: paths.temporary, requiresSharedDownloads: true)
+        let validate: DownloadCoordinator.Validator = { bytes in
+            guard CBZTests.images.contains(bytes) else { throw AppError.parseMismatch }
+        }
+        try await DownloadStorageMigration.prepareSharedDownloads(in: layout, validateImage: validate)
+        let storage = try await LibraryStorage.open(layout: layout, validateImage: validate)
+        let root = storage.layout.downloads
+        // The same gallery belongs to two owners. Only the loose copy has a folder and progress.
+        let loose = Fixture(root), packed = Fixture(root)
+        let first = try await loose.setup(storage: storage)
+        let second = try await packed.setup(storage: storage)
+        let db = storage.database
+        let folder = try await db.createFolder(name: DownloadFolderName("Offline"), account: loose.owner)
+        let item = try #require(try await db.downloadLibraryItem(jobID: loose.id, account: loose.owner))
+        try await db.moveItems(expectedMembershipRevisions: [loose.id: item.membershipRevision],
+                               destinationFolderID: folder.id, account: loose.owner)
+        let gid = item.summary.reference.key.galleryID
+        let progress = try ReadingProgress(scope: first.job.scope, galleryID: gid, index: PageIndex(1),
+            fraction: UnitFraction(0.5), readingMode: .vertical, updatedAt: Date(timeIntervalSince1970: 42))
+        try await db.saveProgress(progress)
+        let converter = Converter(database: db, root: root, publicRoot: storage.publicDownloads,
+                                  validate: validate, check: {})
+        try await converter.convert(second, info: packed.info, packing: true)
+        try await storage.closeForMaintenance()
+        DownloadCBZ.evict(packed.archive)
+        let files = try MigrationFixture.files(in: root)
+        let reopened = try await LibraryStorage.open(layout: layout, resuming: true, validateImage: validate)
+        let restored = reopened.database
+        #expect(try await restored.listFolders(account: loose.owner) == [folder])
+        #expect(try await restored.listFolders(account: packed.owner).isEmpty)
+        #expect(try await restored.downloadLibraryItem(jobID: loose.id, account: loose.owner)?.folderID == folder.id)
+        #expect(try await restored.progress(galleryID: gid, scope: first.job.scope) == progress)
+        #expect(try await restored.progress(galleryID: gid, scope: second.job.scope) == nil)
+        for (fixture, book, other) in [(loose, first, packed), (packed, second, loose)] {
+            #expect(try await restored.download(jobID: fixture.id, account: fixture.owner) == book)
+            #expect(try await restored.download(jobID: fixture.id, account: other.owner) == nil)
+            for page in book.pages {
+                let bytes = try await DownloadMediaReader.bytes(page, root: reopened.layout.downloads,
+                    publicRoot: reopened.publicDownloads, database: restored, owner: fixture.owner)
+                #expect(bytes == CBZTests.images[page.index.value])
+            }
+        }
+        try await reopened.closeForMaintenance()
+        #expect(try MigrationFixture.files(in: root) == files)
+    }
+
     @Test(arguments: Converter.Checkpoint.allCases)
     func interruptedBothWays(_ checkpoint: Converter.Checkpoint) async throws {
         let f = Fixture()
@@ -98,7 +150,7 @@ import ErosPersistence
         var first = try await f.converter()
         first.fault = { point in
             guard point == .writing, visits.withLock({ $0 += 1; return $0 }) == 2 else { return }
-            let name = try #require(fm.contentsOfDirectory(atPath: f.root.path).first { $0.hasPrefix("Ehako-conversion-") })
+            let name = try #require(FileManager.default.contentsOfDirectory(atPath: f.root.path).first { $0.hasPrefix("Ehako-conversion-") })
             let scratch = f.root.appendingPathComponent(name)
             try Data([127]).write(to: scratch.appendingPathComponent("unrelated"))
             throw CancellationError()

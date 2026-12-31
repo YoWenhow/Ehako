@@ -49,19 +49,20 @@ public struct GalleryCommentsParser: Sendable {
             // One bounded DOM walk creates both the copyable body and attributed runs.
             enum Work {case node(Node,URL?,Bool);case text(String,URL?,Bool)}
             var pending:[Work]=[.node(content,nil,true)]
-            var rawBody="";var segments:[CommentBodySegment]=[];var degraded=false;var links=0;var visited=0
+            var rawBody="";var segments:[CommentBodySegment]=[];var links=0;var visited=0
+            var overBudget: Bool {
+                links > CommentBodyPresentation.maximumLinks || segments.count > CommentBodyPresentation.maximumSegments
+            }
             func append(_ value:String,_ target:URL?,_ detect:Bool) {
                 rawBody+=value
-                guard !degraded else{return}
+                guard !overBudget else{return}
                 let runs:[CommentBodySegment]
                 if let target {runs=[.link(label:value,target:target,origin:.anchor)]}
                 else {runs=detect ? BareWebLinks.segments(value) : [.text(value)]}
                 for run in runs where !run.text.isEmpty {
                     if run.target != nil && segments.last?.target != run.target {links+=1}
                     segments.append(run)
-                    if links>CommentBodyPresentation.maximumLinks || segments.count>CommentBodyPresentation.maximumSegments {
-                        degraded=true;segments=[];return
-                    }
+                    if overBudget {return}
                 }
             }
             while let next=pending.popLast() {
@@ -84,7 +85,7 @@ public struct GalleryCommentsParser: Sendable {
             }
             let body=rawBody.trimmingCharacters(in:.whitespacesAndNewlines)
             guard body.utf8.count<=100_000 else{throw AppError.unsupportedContent}
-            if degraded {segments=[.text(body)]}
+            if overBudget {segments=[.text(body)]}
             else {
                 func trim(_ run:CommentBodySegment,leading:Bool) -> CommentBodySegment {
                     let chars=run.text.unicodeScalars
@@ -150,7 +151,7 @@ public struct GalleryCommentsParser: Sendable {
                       try parts[0].select("#postnewcomment a").first()?.text() == "Post New Comment",
                       try parts[0].select("a").array().count == 1,
                       parts[1].tagName() == "a", try parts[1].attr("name") == "cnew",
-                      parts[2].tagName() == "div", try container.ownText().isEmpty,
+                      parts[2].tagName() == "div", container.ownText().isEmpty,
                       try container.text() == parts[0].select("#postnewcomment").text(),
                       try container.select("form").array().count == 1,
                       let form = try parts[2].select("form[method=post]").first(),

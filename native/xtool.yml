@@ -1,8 +1,0 @@
-version: 1
-bundleID: org.ehako.app
-product: ErosNative
-infoPath: Configuration/Info.plist
-iconPath: Resources/AppIcon.png
-resources:
-  - Resources/AppIconCatalog/Assets.car
-  - Resources/AppIconCatalog/AppIcon60x60@2x.png

@@ -32,10 +32,10 @@ public actor CommentMutationService {
         let (_,detail)=try await source(request)
         guard let page=detail.comments else { throw AppError.parseMismatch };return page
     }
-    public func perform(_ mutation: CommentMutation) async throws -> CommentMutationResult {
+    public func perform(_ mutation: CommentMutation, expectedBody: String? = nil) async throws -> CommentMutationResult {
         let phase: StaticString = switch mutation.action { case .post: "post"; case .vote: "vote" }
         do {
-            let result = try await performMutation(mutation)
+            let result = try await performMutation(mutation, expectedBody: expectedBody)
             let outcome: AppOperationOutcome = switch result.draft.state {
             case .confirmed: .succeeded
             case .draft: .cancelled
@@ -53,6 +53,7 @@ public actor CommentMutationService {
             return result
         } catch {
             let outcome: AppOperationOutcome = switch error {
+            case DraftConflict.changed: .failed(.init("COMMENT_DRAFT_CONFLICT"))
             case CommentMutationError.pending: .failed(.init("COMMENT_WRITE_BUSY"))
             case CommentMutationError.unavailable: .failed(.init("COMMENT_WRITE_UNAVAILABLE"))
             default: .ended(with: error)
@@ -62,14 +63,14 @@ public actor CommentMutationService {
         }
     }
 
-    private func performMutation(_ mutation: CommentMutation) async throws -> CommentMutationResult {
+    private func performMutation(_ mutation: CommentMutation, expectedBody: String?) async throws -> CommentMutationResult {
         try storageLease?.admit()
         defer { storageLease?.finish() }
         let request=mutation.request
         let key=request.scope.storage.accountID.value.uuidString+":"+String(request.reference.key.galleryID.value)
         guard pending.insert(key).inserted else { throw CommentMutationError.pending }
         defer { pending.remove(key) }
-        let initial=try await drafts.begin(mutation)
+        let initial=try await drafts.begin(mutation, expectedBody: expectedBody)
         var dispatched=false
         var state: CommentMutationState = .unknown
         var reason: CommentMutationReason? = .unconfirmed

@@ -1,4 +1,5 @@
 import UIKit
+import Accessibility
 import ImageIO
 import ErosCore
 
@@ -76,7 +77,7 @@ private actor ReaderFrameSource {
         restart()
     }
     private var eligible: Bool {
-        window != nil && playbackEnabled && !pressure && UIApplication.shared.applicationState == .active &&
+        window != nil && playbackEnabled && !pressure && AccessibilitySettings.animatedImagesEnabled && UIApplication.shared.applicationState == .active &&
             !PrivacyController.shared.locked && !PrivacyController.shared.busy && !PrivacyController.shared.profileTransitioning
     }
     @objc private func foregrounded() { restart() }
@@ -91,7 +92,7 @@ private actor ReaderFrameSource {
         work?.cancel(); work = nil
         let center = NotificationCenter.default
         for name in [UIApplication.didReceiveMemoryWarningNotification, UIApplication.didBecomeActiveNotification,
-                     UIApplication.willResignActiveNotification] {
+                     UIApplication.willResignActiveNotification, AccessibilitySettings.animatedImagesEnabledDidChangeNotification] {
             center.removeObserver(self, name: name, object: nil)
         }
         let ticket = UUID()
@@ -101,6 +102,7 @@ private actor ReaderFrameSource {
         guard window != nil, playbackEnabled, !pressure else { return }
         center.addObserver(self, selector: #selector(foregrounded), name: UIApplication.didBecomeActiveNotification, object: nil)
         center.addObserver(self, selector: #selector(backgrounding), name: UIApplication.willResignActiveNotification, object: nil)
+        center.addObserver(self, selector: #selector(foregrounded), name: AccessibilitySettings.animatedImagesEnabledDidChangeNotification, object: nil)
         guard eligible else { return }
         center.addObserver(self, selector: #selector(lowMemory), name: UIApplication.didReceiveMemoryWarningNotification, object: nil)
         work = Task { [weak self, weak image] in

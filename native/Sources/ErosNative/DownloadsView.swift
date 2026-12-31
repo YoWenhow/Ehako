@@ -72,11 +72,14 @@ struct DownloadsView: View {
     @State private var preparedEPUB: PreparedDownloadEPUB?
     @State private var epubPickerRequest: EPUBPickerRequest?
     @State private var epubFailure: String?
-    init(coordinator: DownloadCoordinator, database: SQLiteDatabase, repository: DownloadLibraryRepository,
+    @Bindable private var searchNavigation: NativeSearchPage.Navigation
+    @FocusState private var searchFocused: Bool
+    init(searchNavigation: NativeSearchPage.Navigation, coordinator: DownloadCoordinator, database: SQLiteDatabase, repository: DownloadLibraryRepository,
         scope: SessionScope, sessions: any SessionProvider, target: DownloadLibraryTarget = .all,
         metadataRefresh: DownloadMetadataRefreshService,
         openDownloadDetail: @escaping @MainActor (DownloadLibraryItem, DetailTransitionSource) -> Void,
         onSelectionModeChange: @escaping @MainActor (Bool) -> Void) {
+        self.searchNavigation = searchNavigation
         self.coordinator = coordinator
         self.database = database
         self.scope = scope
@@ -249,7 +252,13 @@ struct DownloadsView: View {
         .scrollContentBackground(.hidden).background(Color(uiColor: .systemGroupedBackground))
         .navigationTitle(title).navigationBarTitleDisplayMode(.inline)
         .navigationBarBackButtonHidden(selecting)
-        .searchable(text: $titleQuery, placement: .navigationBarDrawer(displayMode: .always), prompt: "按标题或标签查询")
+        .background(NativeSearchPage(navigation: searchNavigation))
+        .searchable(text: $titleQuery, isPresented: $searchNavigation.searchPresented, placement: .navigationBarDrawer(displayMode: .always), prompt: "按标题或标签查询")
+        .searchFocused($searchFocused)
+        .onSubmit(of: .search) { searchFocused = false }
+        .onChange(of: searchNavigation.searchPresented) { _, active in
+            if !active { searchFocused = false }
+        }
         .searchPresentationToolbarBehavior(.avoidHidingContent)
         .scrollDismissesKeyboard(.immediately)
         .toolbar {

@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Scheme LastUpgradeVersion="2730" version="1.7">
+   <BuildAction parallelizeBuildables="YES" buildImplicitDependencies="YES">
+      <BuildActionEntries/>
+   </BuildAction>
+   <TestAction buildConfiguration="Debug" selectedDebuggerIdentifier="Xcode.DebuggerFoundation.Debugger.LLDB" selectedLauncherIdentifier="Xcode.DebuggerFoundation.Launcher.LLDB">
+      <Testables>
+         <TestableReference skipped="NO" parallelizable="NO">
+            <BuildableReference BuildableIdentifier="primary" BlueprintIdentifier="ErosCoreTests" BuildableName="ErosCoreTests.xctest" BlueprintName="ErosCoreTests" ReferencedContainer="container:Packages/ErosCore"/>
+         </TestableReference>
+         <TestableReference skipped="NO" parallelizable="NO">
+            <BuildableReference BuildableIdentifier="primary" BlueprintIdentifier="ErosNetworkingTests" BuildableName="ErosNetworkingTests.xctest" BlueprintName="ErosNetworkingTests" ReferencedContainer="container:Packages/ErosNetworking"/>
+         </TestableReference>
+         <TestableReference skipped="NO" parallelizable="NO">
+            <BuildableReference BuildableIdentifier="primary" BlueprintIdentifier="ErosPersistenceTests" BuildableName="ErosPersistenceTests.xctest" BlueprintName="ErosPersistenceTests" ReferencedContainer="container:Packages/ErosPersistence"/>
+         </TestableReference>
+         <TestableReference skipped="NO" parallelizable="NO">
+            <BuildableReference BuildableIdentifier="primary" BlueprintIdentifier="ErosSessionTests" BuildableName="ErosSessionTests.xctest" BlueprintName="ErosSessionTests" ReferencedContainer="container:Packages/ErosSession"/>
+         </TestableReference>
+         <TestableReference skipped="NO" parallelizable="NO">
+            <BuildableReference BuildableIdentifier="primary" BlueprintIdentifier="ErosServicesTests" BuildableName="ErosServicesTests.xctest" BlueprintName="ErosServicesTests" ReferencedContainer="container:Packages/ErosServices"/>
+         </TestableReference>
+         <TestableReference skipped="NO" parallelizable="NO">
+            <BuildableReference BuildableIdentifier="primary" BlueprintIdentifier="F21ArchiveExtractionTests" BuildableName="F21ArchiveExtractionTests.xctest" BlueprintName="F21ArchiveExtractionTests" ReferencedContainer="container:Prototypes/F21ArchiveExtraction"/>
+         </TestableReference>
+      </Testables>
+   </TestAction>
+</Scheme>

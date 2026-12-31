@@ -25,7 +25,8 @@ class RepositoryIdentityTests(TestCase):
                         head_repository={"full_name": "YoWenhow/Ehako", "id": 1450887509})
 
     def test_public_artifacts_must_not_include_development_identifiers(self):
-        for value in (b"com.example.ehako", b"com.example.erosnative", b"XTL-01234567"):
+        for value in (b"com.example.ehako", b"com.example.erosnative", b"XTL-01234567",
+                      b"/Users/" + b"example/project/main.swift", b"/private/var/folders/example/build"):
             self.assertIsNotNone(builder.PRIVATE_DATA.search(value))
         self.assertIsNone(builder.PRIVATE_DATA.search(b"org.ehako.app"))
 

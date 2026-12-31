@@ -29,7 +29,7 @@ final class SearchAssistRequestTests:XCTestCase {
             XCTAssertEqual(values["favcat"] ?? nil, "2")
             XCTAssertEqual(values["next"] ?? nil, page == nil ? nil : "123")
             XCTAssertEqual(values["inline_set"] ?? nil, "dm_l")
-            XCTAssertNil(values["sf"])
+            XCTAssertFalse(values.keys.contains("sf"))
             XCTAssertTrue(parts.percentEncodedQuery?.contains("%2B") == true)
         }
     }

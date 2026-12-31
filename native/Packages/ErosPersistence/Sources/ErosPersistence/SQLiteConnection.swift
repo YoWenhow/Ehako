@@ -180,15 +180,17 @@ final class SQLiteConnection: @unchecked Sendable {
         attributes[.posixPermissions] = 0o600
         let partial = published.appendingPathExtension("partial")
         // The name is private to this snapshot. Discard interrupted SQLite scratch files.
-        for suffix in ["", "-journal", "-wal", "-shm"] {
-            let stale = partial.path + suffix
+        let scratch = ["", "-journal", "-wal", "-shm"].map { partial.path + $0 }
+        for stale in scratch {
             do { try files.removeItem(atPath: stale) }
             catch CocoaError.fileNoSuchFile {}
         }
         guard files.createFile(atPath: partial.path, contents: nil, attributes: attributes) else {
             throw AppError.accessDenied
         }
-        defer { try? files.removeItem(at: partial) }
+        // SQLite on Darwin can leave a .partial-shm after switching to DELETE.
+        // The connection closes before cleanup. Never touch the published database.
+        defer { for path in scratch { try? files.removeItem(atPath: path) } }
 
         let source = try Self(path: input.path, flags: SQLITE_OPEN_READONLY)
         defer { source.close() }

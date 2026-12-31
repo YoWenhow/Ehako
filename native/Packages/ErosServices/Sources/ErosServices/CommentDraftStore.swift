@@ -1,6 +1,8 @@
 import Foundation
 import ErosCore
 
+enum DraftConflict: Error { case changed }
+
 public actor CommentDraftStore {
     static let directoryName = "CommentDrafts-v1"
     private let root: URL
@@ -51,23 +53,27 @@ public actor CommentDraftStore {
         try JSONEncoder().encode(value).write(to:url,options:.atomic)
     }
     public func load(request: GalleryRequest) async throws -> CommentDraft { try await check(request);return try read(request).value }
-    public func save(text: String, request: GalleryRequest) async throws -> CommentDraft {
+    public func save(text: String, request: GalleryRequest, replacing original: String? = nil) async throws -> CommentDraft {
         try Task.checkCancellation();try await check(request);try Task.checkCancellation()
         guard text.utf8.count<=65536 else { throw AppError.invalidInput }
         let record = try read(request)
         var value = record.value
         guard value.state != .unknown && value.state != .submitting else { throw CommentMutationError.pending }
-        if value.body==text { return value }
+        if value.body == text { return value }
+        if let original, value.body != original { throw DraftConflict.changed }
         let target = value.body.isEmpty ? try files(request).current : record.url
         value=CommentDraft(body:text,generation:request.scope.generation);try write(value, to: target);return value
     }
-    public func begin(_ mutation: CommentMutation) async throws -> CommentDraft {
+    public func begin(_ mutation: CommentMutation, expectedBody: String? = nil) async throws -> CommentDraft {
         try Task.checkCancellation();try await check(mutation.request);try Task.checkCancellation()
         let record = try read(mutation.request)
         var value = record.value
         guard value.state != .unknown && value.state != .submitting else { throw CommentMutationError.pending }
         let target = value.body.isEmpty ? try files(mutation.request).current : record.url
-        if case .post=mutation.action { value.body=mutation.text }
+        if case .post = mutation.action {
+            if let expectedBody, value.body != expectedBody && value.body != mutation.text { throw DraftConflict.changed }
+            value.body = mutation.text
+        }
         value.state = .submitting;value.action=mutation.action;value.operationID=mutation.id
         value.generation=mutation.request.scope.generation;value.reason=nil;value.confirmedByUser=false
         try write(value, to: target);active.insert(mutation.id);return value

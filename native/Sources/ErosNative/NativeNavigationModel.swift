@@ -49,7 +49,10 @@ extension SiteReadSession {
     }
     private(set) var contexts:[SessionScope:LinkBrowseContext]=[:]
     func selection() -> Binding<Int> {
-        Binding(get:{self.selectedTab},set:{self.gate.select($0);self.selectedTab=$0})
+        Binding(get:{self.selectedTab},set:{ value in
+            self.gate.select(value)
+            self.selectedTab=value
+        })
     }
     func path(_ tab:Int) -> Binding<[OnlineRoute]> {
         Binding(get:{self.paths[tab]},set:{ value in
@@ -261,6 +264,10 @@ struct OnlineRouteHost:View {
     @Environment(\.scenePhase) private var phase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.libraryNativeDetailID) private var libraryNativeDetailID
+    private var isOnlineSearch: Bool {
+        if case .searchResults = route { return true }
+        return false
+    }
     private var outerOwnsTransition: Bool {
         libraryNativeDetailID.map { $0 == route.tabPageID } ?? false
     }
@@ -268,8 +275,10 @@ struct OnlineRouteHost:View {
     init(route:OnlineRoute,model:OnlineLibraryModel,navigation:NativeNavigationModel,tab:Int) {
         self.route=route;self.model=model;self.navigation=navigation;self.tab=tab
         _linkOpener=State(initialValue:NativeLinkOpeningModel(online:model,navigation:navigation,tab:tab))
-        if case .searchResults = route {
+        switch route {
+        case .searchResults, .downloadFolder, .favorites, .history:
             _searchNavigation = State(initialValue: NativeSearchPage.Navigation())
+        default: break
         }
     }
     private var context:LinkBrowseContext? {
@@ -321,6 +330,10 @@ struct OnlineRouteHost:View {
                   scope == activeScope || navigation.context(for: scope, origin: activeScope) != nil else { return }
             let search = SearchResultsRoute(scope: scope, terms: terms)
             navigation.openSearchResults(search, from: route, in: tab)
+        }
+        .onDisappear {
+            guard !isOnlineSearch else { return }
+            searchNavigation?.finishDeparture(removed: !navigation.paths[tab].contains(route))
         }
         .modifier(GalleryRouteTransition(route: route, reduceMotion: reduceMotion, outerOwnsTransition: outerOwnsTransition))
         .background {

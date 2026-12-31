@@ -1096,7 +1096,7 @@ private final class OpenArchiveResponse: URLProtocol {
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func startLoading() {
         let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1",
-            headerFields: ["Content-Length":"64", "ETag":"\"v\""])!
+            headerFields: ["Content-Type":"application/zip", "Content-Length":"64", "ETag":"\"v\""])!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
         client?.urlProtocol(self, didLoad: Data([0x50, 0x4b, 0x03, 0x04] + Array(4...15)))
     }

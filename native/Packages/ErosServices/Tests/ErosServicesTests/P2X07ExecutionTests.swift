@@ -147,7 +147,15 @@ private struct ExecutionFixture {
         return try #require(found)
     }
 
-    func remove() { try? FileManager.default.removeItem(at: root) }
+    func remove() async {
+        await database.close()
+        do {
+            try await storage.archiveJournal.checkpointAndClose()
+            try FileManager.default.removeItem(at: root)
+        } catch {
+            Issue.record(error)
+        }
+    }
 }
 
 func awaitState(isolation: isolated (any Actor)? = #isolation, _ condition: () async throws -> Bool) async throws {
@@ -233,7 +241,7 @@ func awaitState(isolation: isolated (any Actor)? = #isolation, _ condition: () a
     @Test func pendingSubmissionOnlyKeepsCurrentDaemonTransferThenLaunchContinuesSamePrimary() async throws {
         let scheduler = SimulatedDownloadScheduler()
         let fixture = try await ExecutionFixture.make(scheduler: scheduler)
-        defer { fixture.remove() }
+        defer { await fixture.remove() }
         await fixture.coordinator.activate(scope: fixture.scope, foreground: true)
         let job = try await fixture.insert()
         let duplicate = try await fixture.coordinator.enqueue(fixture.summary(), scope: fixture.scope)
@@ -268,7 +276,7 @@ func awaitState(isolation: isolated (any Actor)? = #isolation, _ condition: () a
     @Test func pausingOneMemberRemovesItsPermissionAndLetsAnotherMemberFinish() async throws {
         let scheduler = SimulatedDownloadScheduler()
         let fixture = try await ExecutionFixture.make(scheduler: scheduler)
-        defer { fixture.remove() }
+        defer { await fixture.remove() }
         await fixture.coordinator.activate(scope: fixture.scope, foreground: true)
         let first = try await fixture.insert()
         try await awaitState { await fixture.daemon.starts.count == 1 }
@@ -294,7 +302,7 @@ func awaitState(isolation: isolated (any Actor)? = #isolation, _ condition: () a
     @Test func expiryPausesOnlyItsGenerationAndKeepsTheAlreadyCommittedPage() async throws {
         let scheduler = SimulatedDownloadScheduler()
         let fixture = try await ExecutionFixture.make(scheduler: scheduler)
-        defer { fixture.remove() }
+        defer { await fixture.remove() }
         await fixture.coordinator.activate(scope: fixture.scope, foreground: true)
         let job = try await fixture.insert()
         try await awaitState { await scheduler.submissions.count == 1 }
@@ -327,7 +335,7 @@ func awaitState(isolation: isolated (any Actor)? = #isolation, _ condition: () a
     @Test func continuedOriginalExpiryPreservesLocalPagesAndDoesNotRepeatUncertainRequest() async throws {
         let scheduler = SimulatedDownloadScheduler()
         let fixture = try await ExecutionFixture.make(scheduler: scheduler)
-        defer { fixture.remove() }
+        defer { await fixture.remove() }
         await fixture.coordinator.activate(scope: fixture.scope, foreground: true)
         let job = try await fixture.insert(variant: .original)
         try await awaitState { await scheduler.submissions.count == 1 }
@@ -394,7 +402,7 @@ func awaitState(isolation: isolated (any Actor)? = #isolation, _ condition: () a
     @Test func lateSubmissionAndLaunchCannotRestoreAnEarlierSession() async throws {
         let scheduler = SimulatedDownloadScheduler(holdSubmission: true)
         let fixture = try await ExecutionFixture.make(scheduler: scheduler)
-        defer { fixture.remove() }
+        defer { await fixture.remove() }
         await fixture.coordinator.activate(scope: fixture.scope, foreground: true)
         let job = try await fixture.insert()
         try await awaitState {
@@ -424,7 +432,7 @@ func awaitState(isolation: isolated (any Actor)? = #isolation, _ condition: () a
     @Test func rejectedSubmissionStillFinishesInForeground() async throws {
         let scheduler = SimulatedDownloadScheduler(holdSubmission: true)
         let fixture = try await ExecutionFixture.make(scheduler: scheduler)
-        defer { fixture.remove() }
+        defer { await fixture.remove() }
         await fixture.coordinator.activate(scope: fixture.scope, foreground: true)
         let job = try await fixture.insert(pages: 2)
         try await awaitState {
@@ -452,7 +460,7 @@ func awaitState(isolation: isolated (any Actor)? = #isolation, _ condition: () a
     @Test func receiptWinsOverExpiryAndDeletionIsNotRecreated() async throws {
         let scheduler = SimulatedDownloadScheduler()
         let fixture = try await ExecutionFixture.make(scheduler: scheduler)
-        defer { fixture.remove() }
+        defer { await fixture.remove() }
         await fixture.coordinator.activate(scope: fixture.scope, foreground: true)
         let job = try await fixture.insert(pages: 1)
         try await awaitState {
@@ -507,7 +515,7 @@ func awaitState(isolation: isolated (any Actor)? = #isolation, _ condition: () a
     @Test func losingNetworkPermissionWithinTheSameScopePreventsGrant() async throws {
         let scheduler = SimulatedDownloadScheduler()
         let fixture = try await ExecutionFixture.make(scheduler: scheduler)
-        defer { fixture.remove() }
+        defer { await fixture.remove() }
         await fixture.coordinator.activate(scope: fixture.scope, foreground: true)
         let job = try await fixture.insert()
         try await awaitState {
@@ -528,7 +536,7 @@ func awaitState(isolation: isolated (any Actor)? = #isolation, _ condition: () a
 
     @Test func daemonWakeWaitsForProtectionThenSharesOneGenerationAndReplaysLegacyFormat() async throws {
         let fixture = try await ExecutionFixture.make(scheduler: SimulatedDownloadScheduler())
-        defer { fixture.remove() }
+        defer { await fixture.remove() }
         let id = try await fixture.insert(pages: 1)
         let ticket = BackgroundTransferTicket(jobID: id, generation: 1, index: try PageIndex(0), storage: fixture.scope.storage)
         let inbox = BackgroundDownloadInbox(directory: fixture.storage.layout.inbox)

@@ -30,6 +30,16 @@ struct CommentComposerSheet: View {
                     }
                 }
                 if !model.message.isEmpty { Section { Text(model.message).foregroundStyle(.secondary) } }
+                if model.conflict {
+                    Section("尚未保存的输入") {
+                        Text(verbatim:model.text).textSelection(.enabled)
+                        if !model.unresolved {
+                            Button("放弃当前输入并读取最新草稿",role:.destructive) {
+                                Task { await model.reloadConflict() }
+                            }.disabled(model.busy)
+                        }
+                    }
+                }
                 if model.preparation == .retry {
                     Button("重试读取本地草稿") { Task { await model.load() } }
                 }
@@ -84,7 +94,7 @@ struct CommentComposerSheet: View {
                     Button("保留待确认记录并关闭") { dismiss() }
                     Button("继续编辑", role: .cancel) {}
                 case .resolve:
-                    Button("确认操作已成功") { Task { if await model.resolve(success: true) { dismiss() } } }
+                    Button("确认操作已成功") { Task { if await model.resolve(success: true), !model.conflict { dismiss() } } }
                     Button("确认未成功，保留草稿") { Task { _ = await model.resolve(success: false) } }
                     Button("继续核对", role: .cancel) {}
                 }

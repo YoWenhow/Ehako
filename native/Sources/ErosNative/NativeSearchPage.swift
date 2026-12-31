@@ -15,33 +15,38 @@ struct NativeSearchPage: UIViewRepresentable {
         var searchPresented = false
         @ObservationIgnored private weak var owner: UIViewController?
         @ObservationIgnored private weak var controller: UINavigationController?
+        @ObservationIgnored private weak var attachedSearch: UISearchController?
         @ObservationIgnored private var requestID: UUID?
 
         fileprivate func attach(_ page: (navigation: UINavigationController, owner: UIViewController)) {
+            if owner !== page.owner { attachedSearch = nil }
             owner = page.owner
             controller = page.navigation
+            if let search = page.owner.navigationItem.searchController { attachedSearch = search }
         }
         func cancel() { requestID = nil }
 
         /// Fallback for system-driven teardown without a native return observation.
-        func finishDeparture() {
-            guard let owner, let controller, owner.navigationItem.searchController != nil else { return }
-            let clear: @MainActor () -> Void = { [weak self, weak owner, weak controller] in
-                guard let owner, let controller,
-                      !controller.viewControllers.contains(where: { $0 === owner }) else { return }
-                self?.retireSearchPresentation(on: owner)
+        func finishDeparture(removed: Bool = false) {
+            guard let owner, let controller else {
+                if removed { searchPresented = false }
+                return
             }
+            let search = owner.navigationItem.searchController ?? attachedSearch
             if let transition = controller.transitionCoordinator,
                transition.viewController(forKey: .from) === owner,
-               transition.animate(alongsideTransition: nil, completion: { context in
-                   if !context.isCancelled { clear() }
+               transition.animate(alongsideTransition: nil, completion: { [self] context in
+                   guard !context.isCancelled, !controller.viewControllers.contains(where: { $0 === owner }) else { return }
+                   retireSearchPresentation(on: owner, original:search)
                }) { return }
-            clear()
+            if removed || !controller.viewControllers.contains(where: { $0 === owner }) {
+                retireSearchPresentation(on:owner,original:search)
+            }
         }
 
         /// UIKit and the SwiftUI binding both belong to the departing page.
-        func retireSearchPresentation(on owner: UIViewController) {
-            let search = owner.navigationItem.searchController
+        func retireSearchPresentation(on owner: UIViewController, original: UISearchController? = nil) {
+            let search = original ?? owner.navigationItem.searchController ?? attachedSearch
             searchPresented = false
             #if DEBUG
             NativeUITrace.shared.event("search.cleanup.before", [
@@ -51,12 +56,16 @@ struct NativeSearchPage: UIViewRepresentable {
             #endif
             UIView.performWithoutAnimation {
                 owner.viewIfLoaded?.endEditing(true)
+                search?.searchBar.searchTextField.resignFirstResponder()
                 search?.searchBar.endEditing(true)
                 search?.viewIfLoaded?.endEditing(true)
                 if let search {
                     search.isActive = false
                     if search.presentingViewController?.presentedViewController === search {
                         search.dismiss(animated: false)
+                    }
+                    if owner.navigationItem.searchController === search {
+                        owner.navigationItem.searchController = nil
                     }
                 }
             }

@@ -36,7 +36,7 @@ public struct MPVImageParser: Sendable {
         let normal = try policy.siteURL(lo, base: base, site: request.scope.storage.site)
         guard normal.path == request.page.pageURL.path, normal.query == nil, normal.fragment == nil,
               try ImageParsing.pageKey(request.page, policy: policy) == locator.imageKey.value,
-              let imageURL = try policy.mediaURL(object["i"] as? String, base: base),
+              let imageURL = policy.mediaURL(object["i"] as? String, base: base),
               let width = object["xres"] as? String, let height = object["yres"] as? String,
               let w = Int(width), let h = Int(height), w > 0, h > 0 else { throw AppError.parseMismatch }
         if ["509.gif", "509s.gif"].contains(imageURL.lastPathComponent.lowercased()) { throw AppError.quotaExceeded }

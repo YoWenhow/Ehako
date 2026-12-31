@@ -3,6 +3,23 @@ import Observation
 import ErosCore
 import ErosPersistence
 
+public enum OnlineResumePolicy: Hashable, Sendable {
+    case ifAvailable, required
+
+    /// Recheck even when the detail button last showed no progress. A previous reader
+    /// may have saved its final position while the detail page was reappearing.
+    public func load(galleryID: GalleryID, scope: SessionScope, history: any HistoryStore,
+                     sessions: any SessionProvider) async throws -> (index: PageIndex, progress: ReadingProgress?) {
+        let session = SessionGuard(provider: sessions)
+        try await session.check(scope)
+        let saved = try await history.load(galleryID: galleryID, scope: scope.storage)
+        try await session.check(scope)
+        if let saved { return (saved.index, saved) }
+        guard self == .ifAvailable else { throw AppError.notFound }
+        return (try PageIndex(0), nil)
+    }
+}
+
 public enum ReaderDecodeFailure: String, Error, Sendable {
     case source = "R_DECODE_SOURCE"
     case incomplete = "R_DECODE_INCOMPLETE"

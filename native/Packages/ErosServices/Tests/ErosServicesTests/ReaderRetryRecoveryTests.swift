@@ -67,6 +67,15 @@ struct ReaderRetryRecoveryTests {
             document = ReaderDocument(reference: reference, scope: scope, repository: RecoveryRepository())
         }
     }
+    @Test func cacheDirectoryFailureStillDeliversValidBytes() async throws {
+        let f = try Fixture()
+        defer { try? FileManager.default.removeItem(at:f.root) }
+        try Data([1]).write(to:f.root.appendingPathComponent(f.scope.storage.accountID.value.uuidString))
+        let bytes = try await f.pipeline.load(document:f.document, index:PageIndex(1))
+        #expect(bytes == Data("PNGpeer".utf8))
+        #expect(await f.transport.peerCalls == 1)
+        #expect(await f.resolver.calls == 1)
+    }
     private func entered(_ transport: RecoveryTransport, _ count: Int) async -> Bool {
         let deadline = ContinuousClock.now.advanced(by: .seconds(1))
         while !(await transport.entered(count)), ContinuousClock.now < deadline { await Task.yield() }

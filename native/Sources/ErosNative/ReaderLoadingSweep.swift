@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import ErosCore
 
 struct ReaderLoadingSweep: UIViewRepresentable {
     @Environment(\.appAccent) private var accent

@@ -234,9 +234,9 @@ struct CompactDownloadRow: View {
                                 Group {
                                     if controlBusy { ProgressView() }
                                     else { Image(systemName:DownloadStateMachine.restartable(item.state) ? "pause.fill" : "play.fill") }
-                                }.frame(width: GalleryListRowStyle.controlWidth, height: 44)
+                                }.frame(width: GalleryListRowStyle.controlWidth, height: 44).contentShape(Rectangle())
                             }.buttonStyle(.plain).foregroundStyle(.tint).appAccentTint()
-                                .accessibleGlass(in:Circle()).disabled(controlBusy)
+                                .disabled(controlBusy)
                                 .accessibilityLabel(DownloadStateMachine.restartable(item.state) ? "暂停下载" : "继续下载")
                         }
                     }.contentShape(Rectangle()).onTapGesture { }

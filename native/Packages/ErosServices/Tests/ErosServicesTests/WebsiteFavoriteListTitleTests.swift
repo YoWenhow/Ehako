@@ -109,6 +109,47 @@ private actor WebsiteFavoriteTitleTransport: HTTPTransport {
         return (RemoteFavoritesViewModel(repository: repo, scope: scope), sessions, transport)
     }
 
+    @Test func appDefaultUsesOneHomepageAndKeepsPagesIfTitleFillFails() async throws {
+        let (model, _, transport) = makeModel()
+        let japanese = AppPreferences().galleryTitleStyle == .japanese
+        #expect(japanese)
+        await model.loadOnAppearance(prefersJapaneseTitles: japanese)
+        #expect(await transport.lists.count == 1)
+        #expect(await transport.metadata.count == 1)
+        #expect(model.groups.count == 10)
+        #expect(model.items.map { $0.displayTitle(preferred: .japanese) } == ["最初の作品", "Original 43"])
+        await model.more()
+        #expect(model.pagesLoaded == 2)
+        #expect(await transport.lists.count == 2)
+        let accepted = model.items
+        let groups = model.groups
+        await transport.omitMetadataOnce()
+        await model.refresh()
+        #expect(await transport.lists.count == 3)
+        #expect(await transport.metadata.count == 3)
+        #expect(model.items == accepted)
+        #expect(model.groups == groups)
+        #expect(model.error == .parseMismatch)
+        #expect(model.retryNeedsRefresh)
+        #expect(model.pagesLoaded == 2)
+        await model.retry()
+        #expect(model.error == nil)
+        #expect(model.pagesLoaded == 1)
+        #expect(model.items.map { $0.displayTitle(preferred: .japanese) } == ["最初の作品", "Original 43"])
+        #expect(await transport.lists.count == 4)
+        #expect(await transport.metadata.count == 4)
+    }
+
+    @Test func defaultRefreshSharesOneHomepageResponse() async {
+        let (model, _, transport) = makeModel()
+        await model.refresh()
+        #expect(model.groups.count == 10)
+        #expect(model.items.count == 2)
+        #expect(await transport.lists.count == 1)
+        await model.refresh()
+        #expect(await transport.lists.count == 2)
+    }
+
     @Test func publishesJapaneseOrConfirmedOriginalOnFirstAndContinuationPages() async throws {
         let (model, _, transport) = makeModel()
         await transport.holdNextMetadata()

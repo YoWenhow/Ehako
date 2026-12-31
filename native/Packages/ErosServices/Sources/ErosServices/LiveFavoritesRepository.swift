@@ -30,20 +30,37 @@ public actor LiveFavoritesRepository: RemoteFavoritesRepository {
     }
     private func response(_ request: FavoritesListRequest) async throws -> HTTPResponse {
         try await check(request.context.scope)
-        let response = try await client.send(builder.favorites(request), expecting: .html)
+        let response: HTTPResponse
+        do { response = try await client.send(builder.favorites(request), expecting: .html) }
+        catch { try await check(request.context.scope); throw error }
         try await check(request.context.scope); return response
     }
+    public func homepage(request: FavoritesListRequest) async throws -> (groups: [FavoriteGroup], page: PagedResult<GallerySummary>) {
+        guard request.groupID == nil, request.titleQuery == nil, request.cursor == nil else { throw AppError.invalidInput }
+        let html = try await response(request)
+        let groups = try parser.groups(html, context: request.context)
+        let page = try parser.list(html, request: request)
+        return (groups, try await resolvingTitles(page, for: request))
+    }
+
     public func groups(scope: SessionScope) async throws -> [FavoriteGroup] {
         let context = RequestContext(scope: scope, queryID: UUID())
         return try parser.groups(await response(FavoritesListRequest(groupID: nil, context: context)), context: context)
     }
     public func list(request: FavoritesListRequest) async throws -> PagedResult<GallerySummary> {
         let page = try parser.list(await response(request), request: request)
-        guard request.prefersJapaneseTitles, !page.items.isEmpty else { return page }
-        guard let titleClient else { throw AppError.unsupportedContent }
+        return try await resolvingTitles(page, for: request)
+    }
+    private func resolvingTitles(_ page: PagedResult<GallerySummary>, for request: FavoritesListRequest) async throws -> PagedResult<GallerySummary> {
         let scope = request.context.scope
-        let resolved = try await GalleryPageMetadata.resolve(page, activeScope: scope, metadataScope: scope,
-            client: titleClient, sessions: SessionGuard(provider: provider), includeTitles: true)
+        let resolved: PagedResult<GallerySummary>
+        if request.prefersJapaneseTitles, !page.items.isEmpty {
+            guard let titleClient else { throw AppError.unsupportedContent }
+            resolved = try await GalleryPageMetadata.resolve(page, activeScope: scope, metadataScope: scope,
+                client: titleClient, sessions: SessionGuard(provider: provider), includeTitles: true)
+        } else {
+            resolved = page
+        }
         try await check(scope)
         return resolved
     }
@@ -61,8 +78,8 @@ public actor LiveFavoritesRepository: RemoteFavoritesRepository {
 
     public func update(request: GalleryRequest, action: FavoriteUpdate) async throws -> FavoriteUpdateResult {
         let phase: StaticString = switch action {
-        case .edit(.add): "saveWebsite"
-        case .edit(.remove): "removeWebsite"
+        case .edit(.add), .merge(.add, _): "saveWebsite"
+        case .edit(.remove), .merge(.remove, _): "removeWebsite"
         case .quickAdd: "quickAddWebsite"
         case .verify: "verifyWebsite"
         }
@@ -83,6 +100,7 @@ public actor LiveFavoritesRepository: RemoteFavoritesRepository {
         } catch {
             let outcome: AppOperationOutcome = switch error {
             case FavoriteWriteFailure.unconfirmed: .unknown(.init("FAVORITE_WRITE_UNCONFIRMED"))
+            case FavoriteWriteFailure.conflict: .failed(.init("FAVORITE_EDIT_CONFLICT"))
             case FavoriteWriteFailure.pending: .failed(.init("FAVORITE_WRITE_BUSY"))
             default: .ended(with: error)
             }
@@ -114,6 +132,28 @@ public actor LiveFavoritesRepository: RemoteFavoritesRepository {
         switch action {
         case .verify:
             return (.verified(form), false)
+        case .merge(let action, let baseline):
+            switch action {
+            case .remove:
+                guard form.isFavorite else { return (.updated(form), false) }
+                guard form.selectedGroup == baseline.selectedGroup, form.note == baseline.note else {
+                    throw FavoriteWriteFailure.conflict(form)
+                }
+                edit = .remove
+            case .add(let target, let input):
+                let moving = target != baseline.initialGroupID || baseline.selectedGroup == nil
+                let editing = input != nil && input != baseline.note
+                let group = moving ? target : form.initialGroupID
+                guard (baseline.selectedGroup == nil) == !form.isFavorite,
+                      !moving || form.selectedGroup == baseline.selectedGroup || form.selectedGroup == target,
+                      !editing || form.note == baseline.note || form.note == input,
+                      form.groups.contains(where: { $0.id == group }) else {
+                    throw FavoriteWriteFailure.conflict(form)
+                }
+                let note = editing ? input : nil
+                if form.selectedGroup == group && form.note == (note ?? form.note) { return (.updated(form), false) }
+                edit = .add(groupID:group, note:note)
+            }
         case .edit(let value):
             if case .remove = value, !form.isFavorite { return (.updated(form), false) }
             edit = value

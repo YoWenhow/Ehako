@@ -170,6 +170,11 @@ private struct LocalRuleEditor: View {
     let rule: LocalDisplayRule?
     @ObservedObject private var catalog = LocalRulesCatalog.shared
     @Environment(\.dismiss) private var dismiss
+    @State private var exit = EditDismissal()
+    private var changed: Bool {
+        kind != (rule?.kind ?? .tag) || (kind == .tag && namespace != (rule?.namespace ?? "artist")) ||
+        value != (rule?.value ?? "") || enabled != (rule?.enabled ?? true)
+    }
     @State private var kind: LocalRuleKind
     @State private var namespace: String
     @State private var value: String
@@ -203,7 +208,7 @@ private struct LocalRuleEditor: View {
                     Button {
                         Task {
                             await catalog.load(account, force: true)
-                            if catalog.errors[account] == nil { dismiss() }
+                            if catalog.errors[account] == nil { exit.request(ifChanged:changed) { dismiss() } }
                         }
                     } label: {
                         Text("返回并刷新规则").appAccentForeground()
@@ -215,13 +220,13 @@ private struct LocalRuleEditor: View {
                 .navigationTitle(rule == nil ? "新增本地规则" : "编辑本地规则")
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
-                    ToolbarItem(placement: .topBarLeading) { Button("取消") { dismiss() }.disabled(catalog.busy.contains(account)) }
+                    ToolbarItem(placement: .topBarLeading) { Button("取消") { exit.request(ifChanged:changed) { dismiss() } }.disabled(catalog.busy.contains(account)) }
                     ToolbarItem(placement: .topBarTrailing) {
                         Button("保存") { Task { await save() } }
                             .disabled(value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || catalog.busy.contains(account))
                     }
                 }
-                .interactiveDismissDisabled(catalog.busy.contains(account))
+                .confirmEdits(exit, changed:changed, busy:catalog.busy.contains(account)) { dismiss() }
         }
     }
     private func save() async {

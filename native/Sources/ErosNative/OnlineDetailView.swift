@@ -747,7 +747,7 @@ struct OnlineDetailView: View {
     private func thumbnailCell(_ item: GalleryThumbnail, refreshRevision: Int) -> some View {
         let allowsBlocking = !readOnly && readerPipeline != nil && services.storage?.imageBlocks != nil
         return DetailPageThumbnail(item: item, scope: scope, previews: previews, refreshRevision: refreshRevision, open: {
-            openReader(.online(reference, item.page.index, scope, webtoonHint: readerWebtoonHint))
+            openReader(.online(reference, .page(item.page.index), scope, webtoonHint: readerWebtoonHint))
         }, block: allowsBlocking ? { blockThumbnail(item) } : nil)
         .pageEntrance(model.thumbnailEntrance?.cue(for: item.page.index.value), player: previewEntrancePlayer)
     }
@@ -858,22 +858,20 @@ struct OnlineDetailView: View {
                 Label("重试读取进度", systemImage: "arrow.clockwise")
             }.buttonStyle(.bordered).appAccentTint()
         case .saved(let page):
-            Button { openReader(.online(reference, nil, scope, webtoonHint: readerWebtoonHint, prefersDownload: true)) } label: {
+            Button { openReader(.online(reference, .detail(.required), scope, webtoonHint: readerWebtoonHint)) } label: {
                 Label("继续 \(page.displayNumber)", systemImage: "book.fill")
             }.buttonStyle(.borderedProminent).appAccentTint()
         case .none:
-            if let first = try? PageIndex(0) {
-                Button { openReader(.online(reference, first, scope, webtoonHint: readerWebtoonHint, prefersDownload: true)) } label: {
-                    Label("阅读", systemImage: "book.fill")
-                }.buttonStyle(.borderedProminent).appAccentTint()
-            }
+            Button { openReader(.online(reference, .detail(.ifAvailable), scope, webtoonHint: readerWebtoonHint)) } label: {
+                Label("阅读", systemImage: "book.fill")
+            }.buttonStyle(.borderedProminent).appAccentTint()
         }
     }
 
 }
 
 private struct DetailPageThumbnail: View {
-    private static let imageHeight: CGFloat = 150
+    nonisolated private static let imageHeight: CGFloat = 150
     private static let labelHeight: CGFloat = 20
     private static let spacing: CGFloat = 6
     static let height = imageHeight + labelHeight + spacing
@@ -1014,8 +1012,7 @@ struct OnlinePreview: View {
             if let size { onBitmapSize?(size) }
         }
         .onGeometryChange(for: Bool.self) { geometry in
-            let frame = geometry.frame(in: .global)
-            return frame.maxY > -700 && frame.minY < UIScreen.main.bounds.height + 700
+            geometry.isInPreviewViewport(margin:700)
         } action: { nearViewport in
             if deferUntilVisible { isVisible = nearViewport }
         }
@@ -1178,8 +1175,8 @@ struct OnlineDestination: View {
                 } else {NativeStateView(title:"会话已变化",message:"请返回后重新打开评论。",symbol:"text.bubble")}
 
             case .downloadFolder(let target, let scope):
-                if let services = self.services, let coordinator = model.downloads, activeScope == scope {
-                    DownloadsView(coordinator: coordinator, database: services.database, repository: services.downloadLibrary,
+                if let searchNavigation, let services = self.services, let coordinator = model.downloads, activeScope == scope {
+                    DownloadsView(searchNavigation: searchNavigation, coordinator: coordinator, database: services.database, repository: services.downloadLibrary,
                         scope: scope, sessions: services.sessions, target: target, metadataRefresh: services.downloadMetadataRefresh,
                         openDownloadDetail: openDownloadDetail, onSelectionModeChange: onDownloadSelectionChange)
                 } else { Text("会话已变化，请重新打开下载。") }
@@ -1200,16 +1197,16 @@ struct OnlineDestination: View {
                         .nativeTabPage(routeID: search.id, nonScrolling: true)
                 }
             case .favorites(let scope):
-                if let services, activeScope == scope {
-                    FavoritesView(services: services, scope: scope, previews: previews,
+                if let searchNavigation, let services, activeScope == scope {
+                    FavoritesView(searchNavigation: searchNavigation, services: services, scope: scope, previews: previews,
                         websiteAvailable: model.canRequestNetwork && model.state?.authentication == .authenticated,
                         isCoveredByChild: isCoveredByChild).id(scope)
                 } else {
                     NativeStateView(title: "会话已变化", message: "请返回后重新打开收藏夹。", symbol: "star")
                 }
             case .history(let scope):
-                if let services = self.services, activeScope == scope {
-                    OnlineHistoryView(services: services, scope: scope, previews: previews)
+                if let searchNavigation, let services = self.services, activeScope == scope {
+                    OnlineHistoryView(searchNavigation: searchNavigation, services: services, scope: scope, previews: previews)
                 } else { NativeStateView(title: "会话已变化", message: "请返回后重新打开历史。", symbol: "clock") }
             case .detail(let detail):
                 if let services, activeScope == detail.scope, model.canRequestNetwork {

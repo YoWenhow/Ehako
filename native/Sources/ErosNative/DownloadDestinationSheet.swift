@@ -4,6 +4,7 @@ import ErosServices
 import ErosPersistence
 
 struct DownloadDestinationSheet: View {
+    @State private var pickerPresentation = DownloadPickerPresentation()
     @Environment(\.dismiss) private var dismiss
     @State private var details: [DownloadDetailRoute] = []
     @State private var reader: ReaderPresentation?
@@ -114,6 +115,7 @@ struct DownloadDestinationSheet: View {
             }
         }
         .downloadReaderCover($reader, coordinator: coordinator, database: database, sessions: sessions, scope: scope)
+        .environment(pickerPresentation)
         .presentationDetents([.medium])
         .presentationDragIndicator(.visible)
     }

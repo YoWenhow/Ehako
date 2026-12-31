@@ -15,12 +15,30 @@ parser.add_argument('ipa', type=Path)
 parser.add_argument('--expected-bundle-id', default='org.ehako.app')
 parser.add_argument('--signed', action='store_true', help='Require a profile and Mach-O code signature; device install verifies Apple trust.')
 parser.add_argument('--expected-icon-catalog', type=Path, help='Require the known compiled app icon asset catalog.')
+parser.add_argument('--dsym', type=Path, help='Require matching Release debug symbols.')
 parser.add_argument('--require-file-sharing', action='store_true', help='Require a Documents folder visible in Files.')
 args = parser.parse_args()
 
 def require(condition, message):
     if not condition:
         raise SystemExit('FAIL: ' + message)
+
+def _load_command(binary, wanted):
+    commands = struct.unpack_from('<I', binary, 16)[0]
+    offset = 32
+    for _ in range(commands):
+        command, size = struct.unpack_from('<II', binary, offset)
+        if command == wanted:
+            return binary[offset + 8:offset + size]
+        offset += size
+    raise SystemExit(f'FAIL: missing Mach-O command {wanted:#x}')
+
+
+def build_uuid(binary):
+    value = _load_command(binary, 0x1B)  # LC_UUID
+    require(len(value) == 16, 'invalid Mach-O UUID')
+    return value
+
 
 def version(value):
     return f'{value >> 16}.{(value >> 8) & 255}.{value & 255}'
@@ -40,7 +58,9 @@ with zipfile.ZipFile(args.ipa) as archive:
     require(plist['CFBundleIdentifier'] == args.expected_bundle_id, 'unexpected bundle ID')
     require(args.expected_bundle_id == 'org.ehako.app', 'only the exact native Ehako identifier is allowed')
     require(plist.get('CFBundleName') == plist.get('CFBundleDisplayName') == 'Ehako'
-            and 'EhakoMigration' not in plist, 'not the shipping app')
+            and not any(key.startswith('Transfer') or key == 'EhakoMigration' for key in plist),
+            'not the shipping app')
+    require('NSLocalNetworkUsageDescription' not in plist, 'unexpected local network permission')
     require(plist.get('BGTaskSchedulerPermittedIdentifiers') == [args.expected_bundle_id + '.downloads.continued.*'],
             'background task identifier does not match the app')
     require(plist.get('CFBundleURLTypes') == [
@@ -60,6 +80,7 @@ with zipfile.ZipFile(args.ipa) as archive:
     if args.require_file_sharing:
         require(all(file_sharing.values()), 'both file sharing keys must be Boolean true')
     binary = archive.read(prefix + plist['CFBundleExecutable'])
+    require(b'MetricKit.framework' not in binary, 'unexpected metrics framework')
     executable_mode = archive.getinfo(prefix + plist['CFBundleExecutable']).external_attr >> 16
     require(executable_mode & 0o111, 'executable permission missing from ZIP')
     require(len(binary) >= 32, 'truncated Mach-O')
@@ -80,6 +101,12 @@ with zipfile.ZipFile(args.ipa) as archive:
         offset += size
     require(build is not None and build['platform'] == 2, 'Mach-O must target iOS device, not simulator/macOS')
     require(build['minimumOS'] == '27.0.0', 'Mach-O deployment target differs from plist')
+    if args.dsym:
+        dwarf = args.dsym / 'Contents/Resources/DWARF' / 'ErosNative'
+        require(dwarf.is_file(), 'missing Release dSYM')
+        uuid = build_uuid(binary)
+        require(uuid == build_uuid(dwarf.read_bytes()), 'mismatched Release dSYM')
+        build['uuid'] = uuid.hex()
     icon_name = plist['CFBundleIconFile'] + '.png'
     icon = archive.read(prefix + icon_name)
     require(icon[:8] == b'\x89PNG\r\n\x1a\n', 'icon is not PNG')

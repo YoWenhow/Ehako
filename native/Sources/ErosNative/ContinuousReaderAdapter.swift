@@ -16,10 +16,11 @@ struct ContinuousReaderAdapter: UIViewRepresentable {
     let onTap: () -> Void
     let onViewport: (ReaderPrefetchViewport) -> Void
     let onReadable: ([Int]) -> Void
+    let onProgressFailure: (Int?) -> Void
     func makeUIView(context: Context) -> ContinuousReaderScrollView { ContinuousReaderScrollView(model: model, memory: memory, selected: selected, startFraction: startFraction) }
     func updateUIView(_ view: ContinuousReaderScrollView, context: Context) {
         view.onSelect = onSelect; view.onTap = onTap; view.onViewport = onViewport
-        view.onReadable = onReadable
+        view.onReadable = onReadable; view.onProgressFailure = onProgressFailure
         view.barInsets = UIEdgeInsets(top: topBarHeight, left: 0, bottom: bottomBarHeight, right: 0)
         view.update(selected: selected, retry: retry, active: active)
     }
@@ -60,6 +61,7 @@ struct ContinuousReaderAdapter: UIViewRepresentable {
     var onTap: () -> Void = {}
     var onViewport: (ReaderPrefetchViewport) -> Void = { _ in }
     var onReadable: ([Int]) -> Void = { _ in }
+    var onProgressFailure: (Int?) -> Void = { _ in }
     init(model: ReaderViewModel, memory: ReaderImageMemory, selected: Int, startFraction: Double) {
         self.model = model; self.memory = memory; ratios = memory.aspectRatios
         self.selected = selected; lastInput = selected; initialJump = selected
@@ -263,12 +265,10 @@ struct ContinuousReaderAdapter: UIViewRepresentable {
         let fraction = location.index == selected ? location.fraction : 0
         guard let value = try? UnitFraction(fraction),
               let progress = loader.captureDisplayedProgress(index: page, fraction: value) else { return }
-        Task { [weak tile] in
+        Task { [weak self] in
             await loader.displayed(progress)
-            if let tile, tile.loader === loader, loader.progressFailed {
-                tile.message.text = "阅读进度保存失败，请重试"; tile.message.isHidden = false
-                tile.setNeedsLayout()
-            }
+            guard let self, self.active, self.selected == page.value, self.tiles[page.value]?.loader === loader else { return }
+            self.onProgressFailure(loader.progressFailed ? page.value : nil)
         }
     }
     private func cancelTiles() { for tile in tiles.values { tile.cancel() } }

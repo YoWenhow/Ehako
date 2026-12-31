@@ -6,21 +6,48 @@ import plistlib
 import subprocess
 import sys
 import tempfile
+import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
 
-from build_input_files import digest, source_files, validate_snapshot
+from build_input_files import PROJECT_LOCK, SCHEMES, digest, source_files, validate_snapshot
 
 root = Path(__file__).resolve().parents[1]
 sources = source_files(root)
 assert any(r["path"].startswith("Prototypes/F21ArchiveExtraction/Sources/") for r in sources)
 assert any(r["path"].startswith("Vendor/ZIPFoundation/Sources/") for r in sources)
-try:
-    validate_snapshot(root, [r for r in sources if not r["path"].startswith("Prototypes/F21ArchiveExtraction/")])
-except ValueError as exc:
-    assert "Incomplete snapshot" in str(exc)
-else:
-    raise AssertionError("F21 omitted from a supplied snapshot was accepted")
+for prefix in ("Prototypes/F21ArchiveExtraction/", "Ehako.xcodeproj/project.pbxproj", PROJECT_LOCK,
+               f"{SCHEMES}/Ehako.xcscheme", f"{SCHEMES}/EhakoPackages.xcscheme"):
+    try:
+        validate_snapshot(root, [row for row in sources if not row["path"].startswith(prefix)])
+    except ValueError as exc:
+        assert "Incomplete snapshot" in str(exc)
+    else:
+        raise AssertionError("Snapshot missing " + prefix + " was accepted")
+
+# A package product can build while its automatic scheme has no test action.
+tests = ET.parse(root / SCHEMES / "EhakoPackages.xcscheme").findall(
+    "./TestAction/Testables/TestableReference[@skipped='NO']/BuildableReference")
+packages = [p.parent for p in (root / "Packages").glob("*/Package.swift")]
+packages.append(root / "Prototypes/F21ArchiveExtraction")
+expected_tests = [(p.relative_to(root).as_posix(), p.name + "Tests") for p in packages]
+assert sorted((t.get("ReferencedContainer").removeprefix("container:"), t.get("BlueprintIdentifier"))
+              for t in tests) == sorted(expected_tests), "EhakoPackages test membership differs from local packages"
+
+if sys.platform == "darwin":
+    # Plain PBX groups have explicit membership. Catch missing or duplicated App sources.
+    objects = json.loads(subprocess.check_output([
+        "plutil", "-convert", "json", "-o", "-", root/"Ehako.xcodeproj/project.pbxproj"
+    ]))["objects"]
+    references = {v.get("path") for v in objects.values() if v["isa"] == "PBXFileReference"}
+    assert all(path in references for path, _ in expected_tests), "Missing local package file reference"
+    target, = [v for v in objects.values() if v.get("productType") == "com.apple.product-type.application"]
+    phase, = [objects[i] for i in target["buildPhases"] if objects[i]["isa"] == "PBXSourcesBuildPhase"]
+    compiled = [objects[objects[i]["fileRef"]]["path"] for i in phase["files"]]
+    prefix = "Sources/ErosNative/"
+    expected = [row["path"][len(prefix):] for row in sources
+                if row["path"].startswith(prefix) and row["path"].endswith(".swift")]
+    assert sorted(compiled) == sorted(expected), "Ehako target source membership differs from Sources"
 
 def fixture_ipa(path, build, executable=b"synthetic executable", extra=False):
     prefix = "Payload/ErosNative.app/"
@@ -29,7 +56,7 @@ def fixture_ipa(path, build, executable=b"synthetic executable", extra=False):
         ipa.writestr(prefix + "Info.plist", plistlib.dumps({"CFBundleVersion": build, "CFBundleShortVersionString": "0.0"}))
         for name, source in {
             "AppIcon.png": "Resources/AppIcon.png",
-            "ErosNative_ErosNative.bundle/ThirdPartyNotices.txt": "Sources/ErosNative/Resources/ThirdPartyNotices.txt",
+            "ThirdPartyNotices.txt": "Sources/ErosNative/Resources/ThirdPartyNotices.txt",
             "ZIPFoundation_ZIPFoundation.bundle/PrivacyInfo.xcprivacy": "Vendor/ZIPFoundation/Sources/ZIPFoundation/Resources/PrivacyInfo.xcprivacy",
         }.items():
             ipa.write(root/source, prefix + name)

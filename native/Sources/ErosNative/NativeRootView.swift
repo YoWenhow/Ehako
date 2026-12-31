@@ -21,6 +21,7 @@ struct NativeRootView: View {
 
     var body: some View {
         NativeTabShell(sessionManager: app.sessionManager, incomingURL: $incomingURL)
+            .coordinateSpace(name:"ehako.window")
             .environment(\.appAccent, preferences.value.appAccent)
             .background {
                 NativeWindowAppearanceBridge(theme: preferences.value.theme)
@@ -522,7 +523,8 @@ struct NativeTabShell: View {
         return online.state?.scope
     }
 
-    var body: some View {
+
+    private var activeTabContent: some View {
         activatedStorageScreen
         .overlay(alignment: .bottom) {
             ThumbnailImageBlockFeedback()
@@ -573,6 +575,10 @@ struct NativeTabShell: View {
             libraryTabs.invalidate()
             if reading {foregroundClipboard.suppress();linkOpeners[selectedTab].cancel()}
         }
+    }
+
+    var body: some View {
+        activeTabContent
         .onReceive(preferences.$value.map(\.readsClipboard).removeDuplicates()) { enabled in
             if !enabled { foregroundClipboard.suppress() }
         }

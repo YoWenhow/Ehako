@@ -18,10 +18,9 @@ struct PreviewImageArrival<Key: Hashable, Content: View>: View {
     }
 
     var body: some View {
-        let screen = UIScreen.main.bounds
         let waits = !reduceMotion && visible && state.waitsForImage(key) && !memory.hasPresented(key)
         content(waits ? 0 : 1)
-            .onGeometryChange(for: Bool.self) { $0.isInPreviewViewport(fallback: screen) } action: { visible = $0 }
+            .onGeometryChange(for: Bool.self) { $0.isInPreviewViewport() } action: { visible = $0 }
             .onChange(of: Presentation(key: key, ready: ready, visible: visible), initial: true) { _, next in
                 let animate = next.ready && next.visible && waits
                 var updated = state
@@ -41,12 +40,11 @@ struct PreviewImageArrival<Key: Hashable, Content: View>: View {
 }
 
 extension GeometryProxy {
-    func isInPreviewViewport(fallback screen: CGRect) -> Bool {
-        let frame = frame(in: .global)
-        let viewport = bounds(of: .scrollView).map {
-            CGRect(x: frame.minX + $0.minX, y: frame.minY + $0.minY, width: $0.width, height: $0.height)
-        } ?? screen
-        return !frame.isEmpty && frame.intersects(viewport)
+    func isInPreviewViewport(margin: CGFloat = 0) -> Bool {
+        let local = CGRect(origin:.zero, size:size)
+        guard !local.isEmpty else { return false }
+        guard let viewport = bounds(of:.scrollView) ?? bounds(of:.named("ehako.window")) else { return true }
+        return local.intersects(viewport.insetBy(dx:0, dy:-margin))
     }
 }
 

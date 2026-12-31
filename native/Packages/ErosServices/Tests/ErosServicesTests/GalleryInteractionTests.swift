@@ -81,6 +81,26 @@ private actor RatingRefreshRepository: GalleryRepository {
     private func wait(_ wire:InteractionWire) async throws {
         for _ in 0..<1000 { if await wire.waiting(){return};try await Task.sleep(for:.milliseconds(1)) };throw AppError.transport(code:-1001)
     }
+    func testPendingRatingSurvivesFirstDirectoryCreationAndRejectsRedirectedOwner() async throws {
+        let c = try context([])
+        let fm = FileManager.default
+        defer { try? fm.removeItem(at: c.root) }
+        let record = try await c.store.begin(rate, request: c.request)
+        _ = try await c.store.finish(record, state: .unknown, request: c.request)
+        let saved = try await c.store.load(request: c.request)
+        XCTAssertEqual(saved?.id, record.id)
+        XCTAssertEqual(saved?.state, .unknown)
+
+        let owner = c.root.appendingPathComponent(c.request.scope.storage.accountID.value.uuidString)
+        let redirected = c.root.appendingPathComponent("other")
+        try fm.moveItem(at: owner, to: redirected)
+        try fm.createSymbolicLink(at: owner, withDestinationURL: redirected)
+        do {
+            _ = try await c.store.load(request: c.request)
+            XCTFail("A redirected owner must not expose another journal")
+        } catch AppError.accessDenied {}
+    }
+
     func testRatingReceiptOnlyPostsOnceAndNeedsNoFollowupOnEitherSite() async throws {
         for site in [Site.eh, .ex] {
             let body = site == .eh ? html().replacingOccurrences(of: "s.exhentai.org", with: "api.e-hentai.org") : html()
@@ -202,6 +222,32 @@ private actor RatingRefreshRepository: GalleryRepository {
             let result=try await c.service.perform(action,request:c.request);XCTAssertEqual(result.record.state,.confirmed)
         }
     }
+    func testWithdrawalIntentSurvivesReopenFromRatingAndVerifiesWithoutAnotherPost() async throws {
+        for (vote, expected) in [(1, "撤回赞成"), (-1, "撤回反对")] {
+            let c = try context([.init(body:html(vote:vote)), .init(body:"", error:-1001), .init(body:html(vote:0))])
+            defer { try? FileManager.default.removeItem(at:c.root) }
+            let action = GalleryInteractionAction.tag(try TagMutation(namespace:"artist", original:"Canonical Name", direction:-vote))
+            _ = try await c.service.perform(action,request:c.request)
+            let model = GalleryInteractionModel(request:c.request,service:c.service,sessions:c.sessions,snapshot:nil,startsWithRating:true)
+            await model.load()
+            XCTAssertTrue(model.record?.summary.contains(expected) == true)
+            await model.refresh()
+            XCTAssertTrue(model.checked)
+            XCTAssertFalse(model.readbackIsRating)
+            XCTAssertEqual(model.verificationValue,"当前未投票（0）")
+            let posts = await c.wire.requests.filter { $0.method == .post }
+            XCTAssertEqual(posts.count,1)
+        }
+    }
+    func testWithdrawalCannotTurnIntoAnOpposingVote() async throws {
+        let c = try context([.init(body:html(vote:0))])
+        defer { try? FileManager.default.removeItem(at:c.root) }
+        let result = try await c.service.perform(tag,request:c.request,intent:.withdrawOpposition)
+        XCTAssertEqual(result.record.state,.rejected)
+        let requests = await c.wire.requests
+        XCTAssertEqual(requests.map(\.method),[.get])
+    }
+
     func testTagPresenceAloneAndUnknownOrRedirectResponsesAreNotSuccess() async throws {
         for ack in ["{}",try receipt(0),#"{"redirect":"https://evil.invalid","tagpane":""}"#] {
             let c=try context([.init(body:html()),.init(body:ack),.init(body:html(vote:1))]);defer{try? FileManager.default.removeItem(at:c.root)}

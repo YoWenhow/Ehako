@@ -164,9 +164,12 @@ private actor FolderSessionGate: SessionProvider {
         let value=try model(); await value.load(); await enqueuer.hold()
         let first=Task { await value.start() }
         while !(await enqueuer.waiting()) { await Task.yield() }
-        await value.start(); XCTAssertTrue(value.busy)
+        let duplicate = await value.start()
+        XCTAssertFalse(duplicate); XCTAssertTrue(value.busy)
         let ex=SessionScope(storage:StorageScope(accountID:scope.storage.accountID,site:.ex),generation:2)
-        await sessions.update(SessionState(scope:ex,authentication:.authenticated)); await enqueuer.release(); await first.value
+        await sessions.update(SessionState(scope:ex,authentication:.authenticated)); await enqueuer.release()
+        let accepted = await first.value
+        XCTAssertFalse(accepted)
         XCTAssertNil(value.result); XCTAssertNotNil(value.error); XCTAssertFalse(value.busy)
         let calls=await enqueuer.count(); XCTAssertEqual(calls,1)
         let empty=try await items(); XCTAssertTrue(empty.isEmpty)

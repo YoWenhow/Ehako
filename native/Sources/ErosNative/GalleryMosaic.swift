@@ -202,8 +202,7 @@ struct GalleryMosaicTile<Menu: View>: View {
             }
         })
         .onGeometryChange(for: Bool.self) { geometry in
-            let frame = geometry.frame(in: .global)
-            return frame.maxY > 0 && frame.minY < UIScreen.main.bounds.height
+            geometry.isInPreviewViewport()
         } action: { isVisible in
             if loadsMissingTitles { visible = isVisible }
         }
@@ -336,19 +335,27 @@ private struct GalleryMosaicCornerBadges: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.colorSchemeContrast) private var contrast
 
+    @ScaledMetric(relativeTo:.caption2) private var fontSize: CGFloat = 11
+    private func fits(_ text: String, rows: Int) -> Bool {
+        let font = UIFont.monospacedDigitSystemFont(ofSize:fontSize,weight:.semibold)
+        let width = ceil((text as NSString).size(withAttributes:[.font:font]).width) + 10
+        return width <= size.width && CGFloat(rows) * (ceil(font.lineHeight) + 2) + 4 <= size.height
+    }
+
     var body: some View {
+        let visibleLanguage = language.flatMap { fits($0, rows:1) ? $0 : nil }
+        let rows = visibleLanguage == nil ? 1 : 2
         ZStack(alignment: .topTrailing) {
-            if let language, size.height >= 17 {
-                badge(language, color: category.flatMap { GalleryCategoryPalette.color(for: $0, scheme: scheme) })
+            if let visibleLanguage {
+                badge(visibleLanguage, color: category.flatMap { GalleryCategoryPalette.color(for:$0,scheme:scheme) })
             }
-            if (pageCount != nil || readingLabel != nil), size.height >= (language == nil ? 17 : 34) {
-                Group {
-                    if let readingLabel, size.width >= CGFloat(readingLabel.count * 7 + 10) {
-                        badge(readingLabel, color: nil)
-                    } else if let pageCount { badge(String(pageCount), color: nil) }
+            Group {
+                if let readingLabel, fits(readingLabel, rows:rows) {
+                    badge(readingLabel, color:nil)
+                } else if let pageCount, fits(String(pageCount), rows:rows) {
+                    badge(String(pageCount), color:nil)
                 }
-                    .frame(maxHeight: .infinity, alignment: .bottomTrailing)
-            }
+            }.frame(maxHeight:.infinity,alignment:.bottomTrailing)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
         .padding(2)
@@ -358,7 +365,7 @@ private struct GalleryMosaicCornerBadges: View {
 
     private func badge(_ text: String, color: Color?) -> some View {
         ViewThatFits(in: .horizontal) {
-            Text(verbatim: text).font(.system(size: 10, weight: .semibold).monospacedDigit())
+            Text(verbatim: text).font(.system(size: fontSize, weight: .semibold).monospacedDigit())
                 .fixedSize().foregroundStyle(.white)
                 .padding(.horizontal, 3).padding(.vertical, 1)
                 .background {

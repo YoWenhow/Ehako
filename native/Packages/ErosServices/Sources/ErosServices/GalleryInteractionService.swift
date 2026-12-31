@@ -72,6 +72,12 @@ public actor GalleryInteractionService {
         return GalleryInteractionReadback(detail: detail, snapshot: snapshot, metadataSaveFailed: failed, startedAt: startedAt)
     }
 
+    func verification(request: GalleryRequest) async throws -> GalleryInteractionReadback {
+        let start = ContinuousClock.now
+        let (_, detail, snapshot) = try await source(request)
+        return GalleryInteractionReadback(detail:detail, snapshot:snapshot, metadataSaveFailed:false, startedAt:start)
+    }
+
     public func read(request: GalleryRequest) async throws -> GalleryInteractionReadback {
         let startedAt = ContinuousClock.now
         try await check(request)
@@ -107,12 +113,12 @@ public actor GalleryInteractionService {
     }
 
     public func perform(_ action: GalleryInteractionAction, request: GalleryRequest,
-                        ratingPreparation: GalleryRatingPreparation? = nil) async throws -> GalleryInteractionResult {
+                        ratingPreparation: GalleryRatingPreparation? = nil, intent: GalleryTagIntent? = nil) async throws -> GalleryInteractionResult {
         try storageLease?.admit()
         defer { storageLease?.finish() }
         let key=request.scope.storage.accountID.value.uuidString+request.scope.storage.site.rawValue+String(request.reference.key.galleryID.value)
         guard pending.insert(key).inserted else { throw CommentMutationError.pending };defer { pending.remove(key) }
-        let initial=try await store.begin(action,request:request)
+        var initial=try await store.begin(action,request:request)
         var state: CommentMutationState = .unknown
         var dispatched = false
         var readback: GalleryInteractionReadback?
@@ -144,13 +150,11 @@ public actor GalleryInteractionService {
             switch action {
             case .rating(let value): guard baseline.ratingSteps.contains(value.steps) else { throw AppError.accessDenied }
             case .tag(let value):
-                if let existing = baseline.tags.first(where: { $0.id == value.canonical }) {
-                    guard let vote = existing.vote, vote != value.direction else { throw AppError.accessDenied }
-                    expectedVote = vote == -value.direction ? 0 : value.direction
-                } else {
-                    guard baseline.canAddTag, value.direction == 1 else { throw AppError.accessDenied }
-                    expectedVote = 1
+                guard let actual = GalleryTagIntent.intent(for:value, in:baseline), intent == nil || actual == intent else {
+                    throw AppError.accessDenied
                 }
+                initial = try await store.recordIntent(actual, id:initial.id, request:request)
+                expectedVote = (actual == .withdrawApproval || actual == .withdrawOpposition) ? 0 : value.direction
             }
 
             let post = try EndpointBuilder(policy: client.classifier.policy).galleryInteraction(action, request: request, api: api)

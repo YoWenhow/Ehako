@@ -48,6 +48,22 @@ final class CommentLinksTests:XCTestCase {
         let item=try parse(html,base:base)
         XCTAssertTrue(item.body.contains("label69"));XCTAssertEqual(item.bodySegments,[.text(item.body)])
     }
+    func testLinkLimitKeepsAllTargetsUntilOneMoreLinkArrives() throws {
+        let limit = CommentBodyPresentation.maximumLinks
+        let links = (0..<limit).map { "<a href='https://example.net/\($0)'>x</a>" }.joined()
+        let atLimit = try parse(links)
+        XCTAssertEqual(atLimit.bodySegments?.compactMap(\.target).count, limit)
+        let over = try parse(links + "<a href='https://example.net/extra'>y</a><br>尾部")
+        XCTAssertEqual(over.body, String(repeating: "x", count: limit) + "y\n尾部")
+        XCTAssertEqual(over.bodySegments, [.text(over.body)])
+    }
+    func testSegmentLimitPreservesLaterTextAndDisablesEvenAnEarlierLink() throws {
+        let count = CommentBodyPresentation.maximumSegments + 1
+        let body = "<a href='https://example.net/'>链接</a>" + String(repeating: "<span>x</span>", count: count)
+        let item = try parse(body + "结尾")
+        XCTAssertEqual(item.body, "链接" + String(repeating: "x", count: count) + "结尾")
+        XCTAssertEqual(item.bodySegments, [.text(item.body)])
+    }
     func testBareWebURLKeepsBalancedPathParenthesesButDropsSurroundingPunctuation() {
         let text="See (https://example.net/wiki/Function_(math))."
         let runs=BareWebLinks.segments(text)

@@ -23,6 +23,7 @@ PRIVATE_DATA = re.compile(
     rb"gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{30,}"
     rb"|-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----"
     rb"|(?i:com\.[a-z0-9-]+\.(?:erosnative|eroszoomprobe|ehako)|xtl-[a-f0-9]{8})"
+    rb"|/Users/|/private/var/folders/"
     rb"|(?i:/mnt/[a-z]/users/|[a-z]:\\users\\|/home/[^/\s]+/src/|/var/tmp/eros-native-public-)"
 )
 DOWNLOAD_LINK = re.compile(
@@ -124,8 +125,8 @@ def prepare(source, out, version, build, notes, strip_command):
         def components(version):
             return tuple(map(int, (version + ".0").split(".")[:3]))
 
-        require(components(lock["deploymentTarget"]) <= components(verification["machO"]["sdk"])
-                <= components(lock["darwinSDK"]["version"]), "IPA Mach-O SDK is outside the locked range")
+        require(components(verification["machO"]["sdk"]) == components(lock["macOS"]["sdk"]),
+                "IPA Mach-O SDK differs from the Xcode lock")
         verification["debugSymbolsRemoved"] = stabs
         verification["runtimeSectionsPreserved"] = len(sections)
         (out / "verification.json").write_text(json.dumps(verification, indent=2) + "\n", encoding="utf-8")

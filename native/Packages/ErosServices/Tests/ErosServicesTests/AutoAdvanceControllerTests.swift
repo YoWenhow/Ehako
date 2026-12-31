@@ -241,7 +241,7 @@ private actor AdvanceGatedSession: SessionProvider {
         for explicitClose in [false, true] {
             let clock = AdvanceTestClock(); var events = 0
             var c: AutoAdvanceController? = AutoAdvanceController(scope: scope, sessions: sessions(), clock: clock) { _ in events += 1 }
-            weak var weakController = c
+            weak let weakController = c
             _ = try ready(c!); c!.start(); try await until { await clock.pending == 1 }
             if explicitClose {
                 c!.close(); c!.start(); c!.resume(); XCTAssertEqual(c!.state, .stopped)
@@ -326,16 +326,17 @@ private actor AdvanceGatedSession: SessionProvider {
         await clock.advance(10); try await until { events == 1 }; gate.close()
     }
     func testReaderLiveLifecycleCheckWinsRaceWithoutConsumingPresentation() async throws {
-        let clock = AdvanceTestClock(); var events = 0; var liveReason: AutoAdvancePauseReason?
+        let clock = AdvanceTestClock(); var events = 0
+        let liveReason = TestValue<AutoAdvancePauseReason?>(nil)
         let gate = ReaderAutoAdvanceSession(scope: scope, sessions: sessions(), clock: clock)
-        gate.bind(navigate: { _ in events += 1 }, liveBlocker: { liveReason })
+        gate.bind(navigate: { _ in events += 1 }, liveBlocker: { liveReason.value })
         let token = try gate.present(key: "first", page: PageIndex(0), layout: policy())
         gate.readable(try PageIndex(0), presentation: token); gate.startOrResume()
         try await until { await clock.pending == 1 }
-        liveReason = .sharing; await clock.advance(10)
+        liveReason.value = .sharing; await clock.advance(10)
         try await until { gate.controller.state == .paused(.sharing) }
         XCTAssertEqual(events, 0); XCTAssertEqual(gate.token(for: "first"), token)
-        liveReason = nil; gate.setBlocker(.sharing, active: false); gate.startOrResume()
+        liveReason.value = nil; gate.setBlocker(.sharing, active: false); gate.startOrResume()
         try await until { await clock.pending == 1 }; await clock.advance(10)
         try await until { events == 1 }; gate.close()
     }
@@ -364,10 +365,10 @@ private actor AdvanceGatedSession: SessionProvider {
     }
     func testReaderCloseReleasesNavigationCaptureAndNoLateEvents() async throws {
         final class Owner { }
-        var owner: Owner? = Owner(); weak var weakOwner = owner
+        var owner: Owner? = Owner(); weak let weakOwner = owner
         let clock = AdvanceTestClock()
         var gate: ReaderAutoAdvanceSession? = ReaderAutoAdvanceSession(scope: scope, sessions: sessions(), clock: clock)
-        weak var weakGate = gate
+        weak let weakGate = gate
         gate!.bind(navigate: { [captured = owner!] _ in _ = captured; XCTFail() }, liveBlocker: { nil })
         owner = nil; XCTAssertNotNil(weakOwner)
         let token = try gate!.present(key: "first", page: PageIndex(0), layout: policy())

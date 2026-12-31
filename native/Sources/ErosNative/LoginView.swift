@@ -54,7 +54,7 @@ enum LoginMethod: String, Identifiable { case web, localImport; var id: String {
     func submit(onSuccess: @escaping @MainActor () -> Void) {
         guard !busy, !closed else { return }
         busy = true
-        work = Task {
+        work = Task { [self] in
             defer { busy = false; work = nil }
             do {
                 try Task.checkCancellation()

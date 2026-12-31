@@ -31,6 +31,29 @@ import ErosCore
     private var firstPageBoundary: PageBoundary?
     private var acceptedWebsiteRevision: UUID?
     private var retryChildRefresh = false
+    private var retryFirst = false
+    private var groupsRevision = UUID()
+
+    public func invalidateWebsite() {
+        context = RequestContext(scope:scope, queryID:UUID())
+        groupsRevision = UUID()
+        groups = []; loadingGroups = false; loading = false; appearanceContext = nil
+        resetPages()
+    }
+
+    private func resetPages() {
+        items = []; lastPageKeys = []; pagesLoaded = 0; next = nil; consumed = []
+        firstPageBoundary = nil; acceptedWebsiteRevision = nil; pageEntrance = nil
+        retryChildRefresh = false; retryFirst = false
+    }
+
+    private func recordFailure(_ error: Error) {
+        let reason = error as? AppError ?? .parseMismatch
+        if [.staleSession, .scopeMismatch, .authenticationRequired, .accessDenied].contains(reason) {
+            invalidateWebsite()
+        }
+        self.error = reason
+    }
 
     private struct PageBoundary: Equatable {
         let keys: [GalleryKey]
@@ -46,10 +69,11 @@ import ErosCore
     }
     public func loadGroupsIfNeeded() async {
         guard !Task.isCancelled, groups.isEmpty, !loadingGroups else { return }
+        let revision = groupsRevision
         loadingGroups = true
-        defer { loadingGroups = false }
+        defer { if groupsRevision == revision { loadingGroups = false } }
         guard let groups = try? await repository.groups(scope: scope),
-              !Task.isCancelled, self.groups.isEmpty else { return }
+              !Task.isCancelled, groupsRevision == revision, self.groups.isEmpty else { return }
         self.groups = groups
     }
 
@@ -60,7 +84,7 @@ import ErosCore
         // A different selection takes over immediately. Reappearing with the
         // same selection leaves a user-requested refresh or pagination in control.
         guard selectionChanged || !loading || appearanceContext == context else { return }
-        if refreshAfterChild, !selectionChanged, !items.isEmpty {
+        if refreshAfterChild, !selectionChanged, !items.isEmpty, !retryFirst {
             await refreshAcceptedPages(group: group, titleQuery: titleQuery)
             return
         }
@@ -78,12 +102,16 @@ import ErosCore
         context = ticket
         pageEntrance = nil
         appearanceContext = onAppearance ? ticket : nil
+        if groupID != group || self.titleQuery != titleQuery || self.prefersJapaneseTitles != prefersJapaneseTitles {
+            resetPages()
+        }
         groupID = group
         self.titleQuery = titleQuery
         self.prefersJapaneseTitles = prefersJapaneseTitles
         let websiteRevision = WebsiteFavoriteChanges.revision(account: scope.storage.accountID)
-        items = []; lastPageKeys = []; pagesLoaded = 0; next = nil; consumed = []; loading = true; error = nil
-        firstPageBoundary = nil; acceptedWebsiteRevision = nil; retryChildRefresh = false
+        loading = true; error = nil; retryChildRefresh = false
+        if let next { self.next = PageCursor(context: ticket, opaque: next.opaque) }
+        retryFirst = false
         defer {
             if context == ticket {
                 loading = false
@@ -91,15 +119,30 @@ import ErosCore
             }
         }
         do {
-            if groups.isEmpty || !onAppearance {
-                let groups = try await repository.groups(scope: scope)
-                try Task.checkCancellation()
-                guard context == ticket else { return }
-                self.groups = groups
+            let page: PagedResult<GallerySummary>
+            var refreshedGroups: [FavoriteGroup]?
+            let needsGroups = groups.isEmpty || !onAppearance
+            if group == nil, titleQuery == nil, needsGroups {
+                // The title preference changes metadata enrichment, not the homepage GET.
+                let request = try FavoritesListRequest(groupID: nil, context: ticket, prefersJapaneseTitles: prefersJapaneseTitles)
+                let home = try await repository.homepage(request:request)
+                try home.page.validate(current:ticket)
+                for item in home.page.items { try item.reference.validate(scope:scope) }
+                refreshedGroups = home.groups
+                page = home.page
+            } else {
+                if needsGroups {
+                    refreshedGroups = try await repository.groups(scope:scope)
+                    try Task.checkCancellation()
+                    guard context == ticket else { return }
+                }
+                page = try await checkedPage(group:group, titleQuery:titleQuery, ticket:ticket)
             }
-            let page = try await checkedPage(group: group, titleQuery: titleQuery, ticket: ticket)
             guard context == ticket else { return }
             try Task.checkCancellation()
+            if let refreshedGroups { groups = refreshedGroups }
+            retryFirst = false
+            consumed = []
             items = Self.merge(page.items, into: [])
             lastPageKeys = Set(page.items.map(\.reference.key))
             pagesLoaded = 1
@@ -111,7 +154,10 @@ import ErosCore
             AppLog.shared.scheduleOperation(area: "favorites", phase: "loadWebsite",
                 outcome: context == ticket && !Task.isCancelled ? .ended(with: error) : .cancelled, request: ticket.queryID)
             guard !(error is CancellationError), error as? AppError != .cancelled else { return }
-            if context == ticket, !Task.isCancelled { self.error = error as? AppError ?? .parseMismatch }
+            if context == ticket, !Task.isCancelled {
+                retryFirst = true
+                recordFailure(error)
+            }
         }
     }
     private func refreshAcceptedPages(group: String?, titleQuery: String?) async {
@@ -177,8 +223,8 @@ import ErosCore
                 outcome: context == ticket && !Task.isCancelled ? .ended(with: error) : .cancelled, request: ticket.queryID)
             guard context == ticket, !Task.isCancelled,
                   !(error is CancellationError), error as? AppError != .cancelled else { return }
-            self.error = error as? AppError ?? .parseMismatch
-            retryChildRefresh = true
+            recordFailure(error)
+            retryChildRefresh = pagesLoaded > 0
         }
     }
 
@@ -191,7 +237,7 @@ import ErosCore
         for item in page.items { try item.reference.validate(scope: scope) }
         return page
     }
-    public var retryNeedsRefresh: Bool { next == nil || retryChildRefresh }
+    public var retryNeedsRefresh: Bool { retryFirst || next == nil || retryChildRefresh }
     public func retry() async {
         guard !loading else { return }
         if retryChildRefresh {
@@ -230,7 +276,7 @@ import ErosCore
         } catch is CancellationError {
         } catch AppError.cancelled {
         } catch {
-            if context == ticket, !Task.isCancelled { self.error = error as? AppError ?? .parseMismatch }
+            if context == ticket, !Task.isCancelled { recordFailure(error) }
         }
     }
     private static func merge(_ values: [GallerySummary], into existing: [GallerySummary]) -> [GallerySummary] {
@@ -269,7 +315,7 @@ import ErosCore
 
 @MainActor @Observable public final class RemoteFavoriteEditorModel {
     private enum Feedback: Equatable {
-        case updated, alreadyInGroup, verified, pending, failed
+        case updated, alreadyInGroup, verified, pending, failed, conflict
     }
 
     public private(set) var form: FavoritePopup?
@@ -297,6 +343,7 @@ import ErosCore
         case .alreadyInGroup: return "已收藏到此分类。"
         case .verified: return "已刷新网站收藏状态。"
         case .pending: return "此画廊的收藏操作正在进行，请稍后再试。"
+        case .conflict: return "网站收藏已变化。请核对最新分类和备注后再保存。"
         case .failed: return "无法核对网站收藏，请刷新核验后重试。"
         case nil: return nil
         }
@@ -333,9 +380,14 @@ import ErosCore
         await perform(.verify) != nil
     }
 
-    @discardableResult public func save(_ action: FavoriteAction) async -> Bool {
-        guard !unconfirmed, form != nil else { return false }
-        if case .updated = await perform(.edit(action)) { return true }
+    public var hasConflict: Bool { feedback == .conflict }
+    @discardableResult public func save(_ action: FavoriteAction, baseline: FavoriteEditBaseline? = nil) async -> Bool {
+        guard !unconfirmed, let form else { return false }
+        let origin = baseline ?? FavoriteEditBaseline(form)
+        if case .add(let group, let note) = action, group == origin.selectedGroup, (note ?? origin.note) == origin.note {
+            return false
+        }
+        if case .updated = await perform(.merge(action, baseline:origin)) { return true }
         return false
     }
 
@@ -391,6 +443,7 @@ import ErosCore
             switch error {
             case FavoriteWriteFailure.unconfirmed: unconfirmed = true
             case FavoriteWriteFailure.pending: feedback = .pending
+            case FavoriteWriteFailure.conflict(let latest): form = latest; feedback = .conflict
             default: feedback = .failed
             }
             return nil

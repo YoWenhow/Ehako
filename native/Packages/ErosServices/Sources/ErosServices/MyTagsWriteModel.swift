@@ -9,6 +9,7 @@ import ErosNetworking
     public private(set) var cacheSaveFailed = false
     public private(set) var busy = false
     public private(set) var loaded = false
+    public private(set) var setConfirmed = false
     public private(set) var stopRequested = false
     public private(set) var message = ""
     public let scope: SessionScope
@@ -138,6 +139,7 @@ import ErosNetworking
             guard await validateScope(), !Task.isCancelled else { return }
             switch result.status {
             case .confirmed:
+                setConfirmed = true
                 self.snapshot = result.readback?.snapshot
                 cacheSaveFailed = result.readback?.cacheSaveFailed ?? false
                 message = "已保存。"

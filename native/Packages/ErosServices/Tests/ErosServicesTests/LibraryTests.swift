@@ -81,17 +81,17 @@ private actor FeedRepository: GalleryRepository {
         let model = LibraryViewModel(repository: repo)
         let scheduler = AutomaticPagination()
         await model.refresh(scope: scope)
-        var enabled = false
+        let enabled = TestValue(false)
         var budget = HiddenPageBudget()
-        let trigger = PaginationTrigger.automatic(when: { enabled }, consumeBudget: {
+        let trigger = PaginationTrigger.automatic(when: { enabled.value }, consumeBudget: {
             budget.consume(allHidden: true, hasNext: model.next != nil)
         })
 
         XCTAssertNil(scheduler.schedule(trigger) { await model.loadMore(trigger: $0) })
-        enabled = true
+        enabled.value = true
         let queued = scheduler.schedule(trigger) { await model.loadMore(trigger: $0) }
         XCTAssertNotNil(queued)
-        enabled = false
+        enabled.value = false
         await queued?.value
         XCTAssertEqual(budget.batches, 0)
         let stopped = await repo.calls
@@ -100,11 +100,11 @@ private actor FeedRepository: GalleryRepository {
         await model.loadMore()
         XCTAssertEqual(model.pagesLoaded, 2)
         XCTAssertEqual(budget.batches, 0)
-        enabled = true
+        enabled.value = true
         await repo.configure(blocked: true)
         let running = scheduler.schedule(trigger) { await model.loadMore(trigger: $0) }
         while !(await repo.waiting()) { await Task.yield() }
-        enabled = false
+        enabled.value = false
         scheduler.cancelPending()
         await repo.release()
         await running?.value

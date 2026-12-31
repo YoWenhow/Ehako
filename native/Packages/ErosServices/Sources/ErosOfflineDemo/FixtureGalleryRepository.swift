@@ -28,8 +28,8 @@ public actor FixtureTransport: HTTPTransport {
     public init(scenario: FixtureScenario = FixtureScenario(),clock: any Clock = SystemNetworkClock()) { self.scenario = scenario;self.clock = clock }
     public func configure(_ scenario: FixtureScenario) { self.scenario = scenario }
     private func resource(_ name: String) throws -> Data {
-        guard let root = Bundle.module.url(forResource: "Resources",withExtension: nil) else { throw AppError.notFound }
-        return try Data(contentsOf: root.appendingPathComponent(name))
+        guard let resource = Bundle.module.url(forResource: name, withExtension: nil) else { throw AppError.notFound }
+        return try Data(contentsOf: resource)
     }
     public func send(request: HTTPRequest) async throws -> HTTPResponse {
         try Self.policy.validate(request);try Task.checkCancellation()

@@ -70,7 +70,9 @@ public actor BackgroundReceiptReceiver {
         if let imageBlocks,let digest {blocked=try await imageBlocks.match(digest:digest,owner:ticket.storage.accountID) != nil}else{blocked=false}
         try storageLease?.check()
         let directory=root.appendingPathComponent(ticket.jobID.uuidString)
-        guard directory.resolvingSymlinksInPath()==directory else{throw AppError.accessDenied}
+        // Another receipt can create this directory during the database await.
+        // Darwin then adds a directory slash to the resolved URL, without changing its path.
+        guard directory.resolvingSymlinksInPath().path == directory.path else { throw AppError.accessDenied }
         try publicRoot?.check()
         if publicRoot == nil { try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true) }
         let target=directory.appendingPathComponent("\(ticket.index.value).img")
@@ -83,7 +85,8 @@ public actor BackgroundReceiptReceiver {
         let page=try DownloadPage(jobID:ticket.jobID,index:ticket.index,state:blocked ? .skipped : .completed,
             relativePath:RelativePath("\(ticket.jobID.uuidString)/\(ticket.index.value).img"),size:NonnegativeCount(bytes.count),contentDigest:digest)
         let accepted = try await database.acceptBackgroundPage(jobID:ticket.jobID,scope:ticket.storage,generation:ticket.generation,page:page) {
-            guard directory.resolvingSymlinksInPath()==directory,target.resolvingSymlinksInPath()==target else{throw AppError.accessDenied}
+            guard directory.resolvingSymlinksInPath().path == directory.path,
+                  target.resolvingSymlinksInPath().path == target.path else { throw AppError.accessDenied }
             if let publicRoot {
                 try publicRoot.check()
                 if (try? StorageDocuments.read(target, maximumBytes: ImagePipeline.maximumBytes)) != bytes {

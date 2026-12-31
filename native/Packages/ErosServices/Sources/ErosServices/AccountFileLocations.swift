@@ -13,7 +13,8 @@ struct AccountFileLocations {
             (site, directory.appendingPathComponent(site.rawValue).appendingPathComponent(filename))
         }
         let oldPaths = legacy.flatMap { [$0.url.deletingLastPathComponent(), $0.url] }
-        guard ([root, directory, current] + oldPaths).allSatisfy({ $0.resolvingSymlinksInPath() == $0 }) else {
+        // On iOS the directory hint may change when a folder is created or does not yet exist.
+        guard ([root, directory, current] + oldPaths).allSatisfy({ $0.resolvingSymlinksInPath().path == $0.path }) else {
             throw AppError.accessDenied
         }
     }

@@ -159,7 +159,10 @@ private actor OriginImageFixtureTransport: HTTPTransport {
 
     func testBatchRechecksCompletionGenerationAndNetwork() async throws {
         let h = try await make()
-        defer { try? FileManager.default.removeItem(at: h.root) }
+        defer {
+            await h.db.close()
+            try? FileManager.default.removeItem(at: h.root)
+        }
         let coordinator = h.coordinator()
         try await coordinator.enqueue(h.summary, scope: h.scope)
         let initial = try await wait(h, .queued)
@@ -193,7 +196,10 @@ private actor OriginImageFixtureTransport: HTTPTransport {
 
     func testExistingCompletedDownloadReconcilesNewRulesWithoutTransfers() async throws {
         let h = try await make()
-        defer { try? FileManager.default.removeItem(at: h.root) }
+        defer {
+            await h.db.close()
+            try? FileManager.default.removeItem(at: h.root)
+        }
         let original = h.coordinator()
         _ = try await original.enqueue(h.summary, scope: h.scope)
         await original.activate(scope: h.scope, foreground: true)
@@ -215,7 +221,10 @@ private actor OriginImageFixtureTransport: HTTPTransport {
     func testBlockedDownloadPagesAreExcludedFromProgressAndRetainedForOfflineReading() async throws {
         for allBlocked in [false, true] {
             let h = try await make()
-            defer { try? FileManager.default.removeItem(at: h.root) }
+            defer {
+                await h.db.close()
+                try? FileManager.default.removeItem(at: h.root)
+            }
             let blocks = ImageBlockService(url: h.root.appendingPathComponent("blocks.sqlite"))
             var entries: [BlockImageEntry] = []
             for index in (allBlocked ? [0,1,2] : [1]) {
@@ -596,7 +605,7 @@ private actor OriginImageFixtureTransport: HTTPTransport {
         await h.provider.update(SessionState(scope: ex, authentication: .authenticated))
         let summary = try GallerySummary(reference: GalleryReference(key: GalleryKey(site: .ex, galleryID: h.summary.reference.key.galleryID), token: h.summary.reference.token), title: "EX-only", pageCount: h.summary.pageCount)
         let coordinator = DownloadCoordinator(database: h.db, repository: SwitchingDownloadRepository(), sessions: h.provider, root: h.root.appendingPathComponent("Downloads"), validate: { _ in }, load: { document, index in
-            guard await document.reference.key.site == .ex else { throw AppError.notFound }
+            guard document.reference.key.site == .ex else { throw AppError.notFound }
             return try await h.bytes.load(index.value)
         })
         await h.bytes.configure(held: true)

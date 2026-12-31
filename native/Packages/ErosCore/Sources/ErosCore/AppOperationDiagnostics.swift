@@ -132,11 +132,16 @@ public enum AppOperationOutcome: Sendable {
 extension AppLog {
     public nonisolated func scheduleOperation(area: StaticString, phase: StaticString, outcome: AppOperationOutcome,
                                               request: UUID? = nil, pageIndex: PageIndex? = nil) {
-        Task { await recordOperation(area: area, phase: phase, outcome: outcome, request: request, pageIndex: pageIndex) }
+        Task { await logOperation(area: area, phase: phase, outcome: outcome, request: request, pageIndex: pageIndex) }
     }
 
     public func recordOperation(area: StaticString, phase: StaticString, outcome: AppOperationOutcome,
                                 request: UUID? = nil, pageIndex: PageIndex? = nil) {
+        logOperation(area: area, phase: phase, outcome: outcome, request: request, pageIndex: pageIndex)
+    }
+
+    private func logOperation(area: StaticString, phase: StaticString, outcome: AppOperationOutcome,
+                              request: UUID?, pageIndex: PageIndex?) {
         var fields: [AppLogField: AppLogValue] = [.area: .label(area), .phase: .label(phase), .outcome: .label(outcome.label)]
         if let code = outcome.code { fields[.code] = .code(code) }
         if let pageIndex { fields[.pageIndex] = .integer(pageIndex.value) }

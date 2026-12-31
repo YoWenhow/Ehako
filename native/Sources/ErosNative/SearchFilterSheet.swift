@@ -7,12 +7,14 @@ final class SearchFilterSheetContext: Identifiable {
     let id = UUID()
     let scope: SessionScope
     var draft: SearchFilterDraft
+    let original: SearchFilterDraft
     fileprivate var scrollPosition = ScrollPosition(edge: .top)
     @ObservationIgnored fileprivate var scrollMemory = SearchFilterScrollMemory()
 
     init(scope: SessionScope, draft: SearchFilterDraft) {
         self.scope = scope
         self.draft = draft
+        self.original = draft
     }
 }
 
@@ -20,6 +22,10 @@ struct SearchFilterSheet: View {
     @Bindable var context: SearchFilterSheetContext
     let preferencesMessage: String?
     var purpose: Purpose = .search
+    var parentChanged = false
+    var closeSheet: (() -> Void)? = nil
+    @State private var exit = EditDismissal()
+    private var changed: Bool { purpose == .quickSearch && context.draft != context.original }
     let onApply: @MainActor (SearchFilterDraft, SessionScope) throws -> Void
     @State private var message: String?
     @State private var scrollPhase: ScrollPhase = .idle
@@ -43,7 +49,15 @@ struct SearchFilterSheet: View {
     private enum PageField: Hashable { case minimum, maximum }
 
     var body: some View {
-        NavigationStack {
+        if purpose == .quickSearch {
+            contents.navigationBarBackButtonHidden(changed)
+                .confirmEdits(exit, changed:changed || parentChanged) { closeSheet?() }
+        } else {
+            NavigationStack { contents }
+        }
+    }
+
+    private var contents: some View {
             ScrollView {
                 filterSections
                     .padding(.horizontal, SearchFilterLayout.cardMargin)
@@ -87,14 +101,13 @@ struct SearchFilterSheet: View {
             .navigationTitle("高级筛选")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
+                ToolbarItem(placement: .cancellationAction) { Button("取消") { exit.request(ifChanged:changed) { dismiss() } } }
                 ToolbarItem(placement: .confirmationAction) { Button("应用") { apply() } }
                 ToolbarItemGroup(placement: .keyboard) {
                     Spacer()
                     Button("收起键盘") { pageField = nil }
                 }
             }
-        }
     }
 
     private var filterSections: some View {
@@ -321,7 +334,7 @@ struct SearchCategoryTag: View {
         let shape = RoundedRectangle(cornerRadius: 8)
         let color = GalleryCategoryPalette.color(for: category.rawValue, scheme: scheme) ?? Color.secondary
         let fill = contrast == .increased ? Color.primary : color
-        let foreground: Color = selected ? (contrast == .increased ? Color(uiColor: .systemBackground) : .white) : .primary
+        let foreground: Color = selected ? (contrast == .increased ? Color(uiColor: .systemBackground) : GalleryCategoryPalette.foreground(for:category.rawValue, scheme:scheme)) : .primary
 
         return Button(action: toggle) {
             shape.fill(selected ? fill : fill.opacity(0.12))

@@ -158,6 +158,7 @@ private struct CommentRow: View {
     let blockAuthor: (String) -> Void
     @State private var expanded = false
     @Environment(\.openURL) private var openURL
+    @Environment(\.dynamicTypeSize) private var typeSize
     private var segments:[CommentBodySegment] {CommentBodyPresentation.segments(for:comment)}
     private var links:[URL] {var seen=Set<URL>();return segments.compactMap(\.target).filter{seen.insert($0).inserted}}
     private var attributed:AttributedString {
@@ -181,6 +182,11 @@ private struct CommentRow: View {
                         .contextMenu {
                             Button("屏蔽此用户的评论", systemImage: "person.crop.circle.badge.minus") { blockAuthor(author) }
                         }
+                    Menu {
+                        Button("屏蔽此用户的评论", systemImage:"person.crop.circle.badge.minus") { blockAuthor(author) }
+                    } label: {
+                        Image(systemName:"ellipsis.circle").frame(width:44,height:44).contentShape(Rectangle())
+                    }.accessibilityLabel("评论作者操作")
                 } else if comment.id == "0" {
                     Text("上传者评论").font(.subheadline)
                 }
@@ -195,21 +201,53 @@ private struct CommentRow: View {
                     ForEach(links, id: \.self) { url in
                         Button(url.absoluteString, systemImage: "link") { openURL(url) }
                     }
-                } label:{Label("链接地址",systemImage:"link").font(.caption)}
+                } label: { Label("链接地址", systemImage: "link").font(.caption).commentActionTarget() }
                 .accessibilityHint("查看实际网址，选择后打开")
             }
-            if !readOnly && (comment.canVoteUp == true || comment.canVoteDown == true || comment.replyPrefix != nil) {
-                HStack(spacing:20) {
-                    if comment.replyPrefix != nil { Button(action:reply) { Label("回复",systemImage:"arrowshape.turn.up.left") }.font(.caption) }
-                    if comment.canVoteUp == true { Button { vote(.up) } label: { Image(systemName:(receipt?.vote ?? comment.myVote ?? 0) > 0 ? "hand.thumbsup.fill" : "hand.thumbsup") }.accessibilityLabel("赞") }
-                    if comment.canVoteDown == true { Button { vote(.down) } label: { Image(systemName:(receipt?.vote ?? comment.myVote ?? 0) < 0 ? "hand.thumbsdown.fill" : "hand.thumbsdown") }.accessibilityLabel("踩") }
-                }.buttonStyle(.plain).foregroundStyle(.tint).appAccentTint().disabled(busy)
-            }
-            // Character counts cannot predict wrapping at accessibility text sizes.
-            // Keep an explicit full-text route for every nonempty comment.
-            if !comment.body.isEmpty {
-                Button(expanded ? "收起" : "展开全文") { expanded.toggle() }.font(.caption)
+            let actions = typeSize.isAccessibilitySize
+                ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
+                : AnyLayout(HStackLayout(spacing: 16))
+            actions {
+                commentActions
+                // Keep the full-text route available even in read-only mode or while a vote is pending.
+                if !comment.body.isEmpty {
+                    Button { expanded.toggle() } label: {
+                        Text(expanded ? "收起" : "展开全文").font(.caption).commentActionTarget()
+                    }
+                }
             }
         }.frame(maxWidth:.infinity,alignment:.leading).padding()
+    }
+
+    @ViewBuilder private var commentActions: some View {
+        if !readOnly && (comment.canVoteUp == true || comment.canVoteDown == true || comment.replyPrefix != nil) {
+            HStack(spacing: 12) {
+                if comment.replyPrefix != nil {
+                    Button(action: reply) {
+                        Label("回复", systemImage: "arrowshape.turn.up.left").font(.caption).commentActionTarget()
+                    }
+                }
+                if comment.canVoteUp == true {
+                    Button { vote(.up) } label: {
+                        Image(systemName: (receipt?.vote ?? comment.myVote ?? 0) > 0 ? "hand.thumbsup.fill" : "hand.thumbsup")
+                            .commentActionTarget()
+                    }.accessibilityLabel("赞")
+                }
+                if comment.canVoteDown == true {
+                    Button { vote(.down) } label: {
+                        Image(systemName: (receipt?.vote ?? comment.myVote ?? 0) < 0 ? "hand.thumbsdown.fill" : "hand.thumbsdown")
+                            .commentActionTarget()
+                    }.accessibilityLabel("踩")
+                }
+            }.buttonStyle(.plain).foregroundStyle(.tint).appAccentTint().disabled(busy)
+        }
+    }
+}
+
+private extension View {
+    func commentActionTarget() -> some View {
+        fixedSize(horizontal: true, vertical: false)
+            .frame(minWidth: 44, minHeight: 44)
+            .contentShape(Rectangle())
     }
 }

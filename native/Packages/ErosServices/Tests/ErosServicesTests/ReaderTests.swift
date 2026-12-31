@@ -774,9 +774,15 @@ private actor ProgressSessionGate: SessionProvider {
         let pipeline = ImagePipeline(resolver: resolver, sessions: sessions, cacheRoot: cache, transport: transport, diskBudget: 35)
         let doc = ReaderDocument(reference: try reference(), scope: scope, repository: ReaderRepository())
         for index in 0..<3 { _ = try await pipeline.load(document: doc, index: PageIndex(index)) }
-        let files = FileManager.default.enumerator(at: cache, includingPropertiesForKeys: [.fileSizeKey])!
-        var total = 0
-        for case let file as URL in files where file.pathExtension == "img" { total += try file.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0 }
+        func imageBytes(in directory: URL) throws -> Int {
+            let files = FileManager.default.enumerator(at: directory, includingPropertiesForKeys: [.fileSizeKey])!
+            var total = 0
+            for case let file as URL in files where file.pathExtension == "img" {
+                total += try file.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+            }
+            return total
+        }
+        let total = try imageBytes(in: cache)
         XCTAssertLessThanOrEqual(total, 35); XCTAssertTrue(FileManager.default.fileExists(atPath: permanent.path))
         _ = try await pipeline.load(document: doc, index: PageIndex(0))
         let requests = await transport.requests; XCTAssertEqual(requests.count, 4)
@@ -871,6 +877,56 @@ struct ReaderProgressLifecycleTests {
         }
         return Fixture(root: root, database: database, sessions: sessions, scope: scope, reference: reference, first: first, second: second)
     }
+
+    @Test func onlineReadStartsAtFirstPageOnlyWhenProgressIsAbsent() async throws {
+        let f = try await fixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let history = SQLiteHistoryStore(database: f.database)
+        let id = f.reference.key.galleryID
+        let first = try await OnlineResumePolicy.ifAvailable.load(galleryID: id, scope: f.scope,
+            history: history, sessions: f.sessions)
+        #expect(first.index.displayNumber == 1 && first.progress == nil)
+        #expect(try await history.load(galleryID: id, scope: f.scope.storage) == nil)
+
+        // The previous reader saves after the detail page showed “Read”.
+        f.second.mode = .vertical
+        await f.second.displayed(index: try PageIndex(1), fraction: try UnitFraction(0.65))
+        for policy in [OnlineResumePolicy.ifAvailable, .required] {
+            let start = try await policy.load(galleryID: id, scope: f.scope, history: history, sessions: f.sessions)
+            #expect(start.index.displayNumber == 2)
+            #expect(start.progress?.fraction.value == 0.65)
+            #expect(start.progress?.readingMode == .vertical)
+        }
+        try await history.remove(galleryID: id, scope: f.scope.storage)
+        await #expect(throws: AppError.notFound) {
+            try await OnlineResumePolicy.required.load(galleryID: id, scope: f.scope, history: history, sessions: f.sessions)
+        }
+        await f.database.close()
+        await #expect(throws: PersistenceError.closed) {
+            try await OnlineResumePolicy.ifAvailable.load(galleryID: id, scope: f.scope, history: history, sessions: f.sessions)
+        }
+    }
+
+    @Test func onlineReadRejectsSessionChangeAfterEmptyLookup() async throws {
+        actor ChangingSession: SessionProvider {
+            let scope: SessionScope
+            var checked = false
+            init(_ scope: SessionScope) { self.scope = scope }
+            func current() -> SessionState {
+                let latest = checked ? SessionScope(storage: scope.storage, generation: scope.generation + 1) : scope
+                checked = true
+                return SessionState(scope: latest, authentication: .authenticated)
+            }
+        }
+        let f = try await fixture(prepares: false)
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        await #expect(throws: AppError.staleSession) {
+            try await OnlineResumePolicy.ifAvailable.load(galleryID: f.reference.key.galleryID, scope: f.scope,
+                history: SQLiteHistoryStore(database: f.database), sessions: ChangingSession(f.scope))
+        }
+        await f.database.close()
+    }
+
     @Test func finalCapturedAnchorSurvivesStopAndDatabaseReopen() async throws {
         let f = try await fixture(); defer { try? FileManager.default.removeItem(at: f.root) }
         f.first.mode = .vertical

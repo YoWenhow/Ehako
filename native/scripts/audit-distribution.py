@@ -11,10 +11,10 @@ p.add_argument("--source-ipa", type=Path, help="Original unsigned IPA when check
 a = p.parse_args()
 r=Path(__file__).resolve().parents[1];prefix='Payload/ErosNative.app/'
 expected={
-'ErosNative_ErosNative.bundle/ThirdPartyNotices.txt':r/'Sources/ErosNative/Resources/ThirdPartyNotices.txt',
+'ThirdPartyNotices.txt':r/'Sources/ErosNative/Resources/ThirdPartyNotices.txt',
 'ZIPFoundation_ZIPFoundation.bundle/PrivacyInfo.xcprivacy':r/'Vendor/ZIPFoundation/Sources/ZIPFoundation/Resources/PrivacyInfo.xcprivacy',
 'AppIcon.png':r/'Resources/AppIcon.png'}
-platform={'Info.plist','ErosNative','embedded.mobileprovision','_CodeSignature/CodeResources','ErosNative_ErosNative.bundle/Info.plist','ZIPFoundation_ZIPFoundation.bundle/Info.plist'}
+platform={'Info.plist','ErosNative','embedded.mobileprovision','_CodeSignature/CodeResources','ZIPFoundation_ZIPFoundation.bundle/Info.plist'}
 with zipfile.ZipFile(a.ipa) as z:
     info=plistlib.loads(z.read(prefix+'Info.plist'))
     if 'CFBundleIcons' in info:

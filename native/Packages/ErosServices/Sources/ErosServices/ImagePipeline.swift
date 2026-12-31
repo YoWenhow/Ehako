@@ -60,6 +60,7 @@ public actor ImagePipeline {
     private let client: HTTPClient
     private let root: URL
     private var budget: Int
+    private var budgetConfigured = false
     private let offlineLoad: (@Sendable (PageIndex) async throws -> Data)?
     nonisolated var isOffline: Bool { offlineLoad != nil }
     private var pending: [Key: [UUID: Pending]] = [:]
@@ -98,8 +99,11 @@ public actor ImagePipeline {
     }
     public func setDiskBudget(mebibytes: Int) async throws {
         guard [0, 64, 128, 256, 512].contains(mebibytes) else { throw AppError.invalidInput }
-        budget = mebibytes * 1024 * 1024
-        try await trimCache()
+        let bytes = mebibytes * 1024 * 1024
+        guard !budgetConfigured || budget != bytes else { return }
+        budget = bytes
+        try await trimCache(afterWrite:false)
+        budgetConfigured = true
     }
     public func cacheBytes(scope: SessionScope) async throws -> Int64 {
         try await sessions.check(scope)
@@ -221,6 +225,7 @@ public actor ImagePipeline {
         return try await withTaskCancellationHandler {
             let data = try await work.task.value
             try await sessions.check(key.scope)
+            try Task.checkCancellation()
             try storageLease?.check()
             guard pending[key]?[id]?.consumers.contains(consumer) == true else { throw CancellationError() }
             if isPrefetch, !permitsTransfer(key, id: id) { throw PrefetchUnavailable.downloadOccupied }
@@ -374,7 +379,16 @@ public actor ImagePipeline {
     private func write(_ data: Data, key: Key, ticket: UUID) async throws {
         try checkTransfer(key, id: ticket)
         guard latest[key] == ticket else { return }
-        let url = cacheURL(key)
+        do {
+            try persistCache(data, at:cacheURL(key))
+            try await trimCache()
+        } catch is CocoaError {
+            AppLog.shared.scheduleOperation(area:"reader", phase:"cacheWrite", outcome:.failed(.init("READER_CACHE_IO")))
+        }
+        try await sessions.check(key.scope)
+        try checkTransfer(key, id: ticket)
+    }
+    private func persistCache(_ data: Data, at url: URL) throws {
         let manager = FileManager.default
         try manager.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         #if os(iOS)
@@ -383,10 +397,9 @@ public actor ImagePipeline {
         #else
         try data.write(to: url, options: .atomic)
         #endif
-        try await trimCache()
     }
-    private func trimCache() async throws {
-        if try await ImageCacheBudget.shared.trimIfManaged(root: root) { return }
+    private func trimCache(afterWrite: Bool = true) async throws {
+        if try await ImageCacheBudget.shared.trimIfManaged(root: root, afterWrite:afterWrite) { return }
         guard budget > 0 else { return }
         try trimLocalCache()
     }
@@ -399,6 +412,7 @@ public actor ImagePipeline {
             if v.isRegularFile == true { entries.append((file, v.fileSize ?? 0, v.contentModificationDate ?? .distantPast)) }
         }
         var total = entries.reduce(0) { $0 + $1.1 }
+        guard total > budget else { return }
         for entry in entries.sorted(by: { $0.2 < $1.2 }) where total > budget {
             try manager.removeItem(at: entry.0); total -= entry.1
         }

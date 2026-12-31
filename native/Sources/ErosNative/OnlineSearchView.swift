@@ -83,8 +83,10 @@ struct SearchToolSheet: View {
             QuickSearchSheet(scope: context.scope, services: services, initialFilters: context.filters,
                 isCurrent: isCurrent, onRun: onRun)
         case .saveQuickSearch:
-            QuickSearchEditor(scope: context.scope, services: services, terms: context.terms,
-                filters: context.filters, bookmark: context.bookmark, isCurrent: isCurrent)
+            NavigationStack {
+                QuickSearchEditor(scope: context.scope, services: services, terms: context.terms,
+                    filters: context.filters, bookmark: context.bookmark, isCurrent: isCurrent)
+            }
         case .jump:
             SearchJumpSheet(isCurrent: isCurrent, onJump: onJump)
         case .imageSearch:

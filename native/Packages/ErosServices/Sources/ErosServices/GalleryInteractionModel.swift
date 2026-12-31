@@ -13,6 +13,8 @@ import ErosNetworking
     public private(set) var loaded=false
     public private(set) var checked=false
     public private(set) var message=""
+    public private(set) var verificationValue: String?
+    public private(set) var readbackIsRating = false
     private let request: GalleryRequest
     private let service: GalleryInteractionService
     private let sessions: any SessionProvider
@@ -75,6 +77,7 @@ import ErosNetworking
             guard await current(), !Task.isCancelled, !task.isCancelled else { return }
             snapshot = value.snapshot
             ratingPreparation = value.detail.ratingPreparation
+            readbackIsRating = true
             readback = value
             accept(record)
         } catch {
@@ -88,16 +91,22 @@ import ErosNetworking
         metadataSaveFailed = value.metadataSaveFailed
         readback = value
     }
-    public func perform(_ action: GalleryInteractionAction) async {
+    public func perform(_ action: GalleryInteractionAction, intent: GalleryTagIntent? = nil) async {
         guard canSubmit else { return };busy=true;checked=false;defer { busy=false;work=nil }
         let preparation = ratingPreparation
-        let task = Task { try await service.perform(action, request: request, ratingPreparation: preparation) }
+        verificationValue = nil
+        var intended = intent
+        if case .tag(let value) = action, let snapshot, intended == nil {
+            intended = GalleryTagIntent.intent(for:value, in:snapshot)
+            guard intended != nil else { message = "请刷新标签状态后再操作。"; return }
+        }
+        let task = Task { try await service.perform(action, request: request, ratingPreparation: preparation, intent:intended) }
         work = task
         do {
             let result = try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
             guard await current(), !Task.isCancelled else { return }
             accept(result.record)
-            if let value = result.readback { apply(value) }
+            if let value = result.readback { readbackIsRating = false; apply(value) }
             if let update = result.rating {
                 snapshot = (snapshot ?? update.baseline).applyingRating(update.receipt)
                 ratingPreparation = update.preparation
@@ -116,17 +125,42 @@ import ErosNetworking
     public func refresh() async {
         guard !busy else { return };busy=true;checked=false;defer { busy=false;readWork=nil }
         let expected=record?.id
-        let readsRating = resolvesRating || startsWithRating
+        let verifying = unresolved
+        let readsRating = verifying ? resolvesRating : startsWithRating
+        verificationValue = nil
         let task = Task {
+            if verifying { return try await service.verification(request:request) }
             if readsRating { return try await service.prepareRating(request: request, reuseRecent: false) }
             return try await service.read(request: request)
         }
         readWork = task
         do {
             let value=try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
-            guard await current(),!Task.isCancelled else { return }
+            guard await current(), !Task.isCancelled, !task.isCancelled else { return }
             let stored=try await service.store.load(request:request);guard await current(), !Task.isCancelled else { return }
-            apply(value);accept(stored);checked=stored?.id==expected && stored?.state == .unknown
+            guard !task.isCancelled else { return }
+            accept(stored)
+            guard stored?.id == expected else { message = "操作记录已变化，请重新核对。"; return }
+            readbackIsRating = readsRating
+            apply(value)
+            guard verifying, let stored, stored.state == .unknown else { return }
+            switch stored.action {
+            case .rating:
+                if let own = value.snapshot.personalRating {
+                    verificationValue = String(format:"当前个人评分 %.1f 星", own)
+                } else if value.snapshot.hasPersonalRating == false { verificationValue = "当前尚未评分" }
+                else { verificationValue = "未能读取个人评分，请在网站核对。" }
+            case .tag(let tag):
+                let vote = value.snapshot.tags.first { $0.id == tag.canonical }?.vote
+                switch vote {
+                case 1: verificationValue = "当前个人票为赞成（+1）"
+                case -1: verificationValue = "当前个人票为反对（−1）"
+                case 0: verificationValue = "当前未投票（0）"
+                default: verificationValue = "未能读取个人票，请在网站核对。"
+                }
+            }
+            // The explicit decision remains the user's, including when only the website can confirm.
+            checked = true
         } catch { if await current() { message="刷新失败，请检查网络后重试。" } }
     }
     public func resolve(success: Bool) async {
@@ -134,5 +168,5 @@ import ErosNetworking
         do { let value=try await service.store.resolve(id:id,success:success,request:request);guard await current() else { return };accept(value);checked=false }
         catch { checked=false;message="记录已变化，请重新刷新核对。" }
     }
-    public func cancel() { work?.cancel();readWork?.cancel() }
+    public func cancel() { checked = false; work?.cancel();readWork?.cancel() }
 }

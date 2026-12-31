@@ -14,6 +14,23 @@ import ErosServices
         PreviewRasterKey(url: url.appendingPathComponent(String(index)), storage: storage ?? scope.storage, width: width, height: 20, offset: offset)
     }
     func raster() throws -> PreviewRaster { try PreviewRaster(width: 2, height: 3, pixels: Data((0..<24).map(UInt8.init))) }
+    func testFirstWriteCreatesFolderAndSameCacheCanReadCountAndClearIt() async throws {
+        let parent = try root()
+        defer { try? FileManager.default.removeItem(at: parent) }
+        let sessions = MutableSessionProvider(SessionState(scope: scope, authentication: .authenticated))
+        let cache = PreviewRasterDiskCache(root: parent.appendingPathComponent("new"), sessions: sessions)
+        let image = try raster()
+        let ticket = try await cache.writeTicket(scope: scope)
+        try await cache.write(image, key: key(), scope: scope, ticket: ticket)
+        let result = try await cache.read(key(), scope: scope)
+        let bytes = try await cache.bytes(scope: scope)
+        XCTAssertEqual(result, image)
+        XCTAssertGreaterThan(bytes, 0)
+        try await cache.clear(scope: scope)
+        let removed = try await cache.read(key(), scope: scope)
+        XCTAssertNil(removed)
+    }
+
     func testRawPixelsRoundTripAcrossNewStoreAndSessionGeneration() async throws {
         let root = try root(); defer { try? FileManager.default.removeItem(at: root) }
         let sessions = MutableSessionProvider(SessionState(scope: scope, authentication: .authenticated))

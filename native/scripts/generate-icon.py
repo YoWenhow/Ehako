@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Render the approved default SVG into xtool's opaque 1024px AppIcon.png."""
+"""Render the approved default SVG into the opaque 1024px AppIcon.png."""
 from ctypes import CDLL, POINTER, Structure, byref, c_char_p, c_double, c_int, c_size_t, c_void_p
 import os
 from pathlib import Path

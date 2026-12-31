@@ -73,6 +73,23 @@ private actor FavoriteTransport: HTTPTransport {
 
 @MainActor final class RemoteFavoritesTests: XCTestCase {
     private let scope = SessionScope(storage: StorageScope(accountID: AccountID(UUID()), site: .eh), generation: 1)
+    func testConcurrentNoteSurvivesGroupOnlyEdit() async throws {
+        let wire = FavoriteTransport()
+        let session = MutableSessionProvider(SessionState(scope:scope, authentication:.authenticated))
+        let model = try editor(wire, session, preferences().0)
+        await wire.configureForm(group:"1", note:"old")
+        _ = await model.loadEditor()
+        await wire.configureForm(group:"1", note:"new")
+        let ok = await model.save(.add(groupID:"2", note:"old"))
+        XCTAssertTrue(ok)
+        XCTAssertEqual(model.form?.note, "new")
+        await wire.configureForm(group:"2", note:"remote")
+        let conflict = await model.save(.add(groupID:"2", note:"local"))
+        XCTAssertFalse(conflict)
+        let counts = await wire.counters()
+        XCTAssertEqual(counts.0, 1)
+    }
+
     private func reference(site: Site = .eh, gallery: Int64 = 42) throws -> GalleryReference {
         GalleryReference(key: GalleryKey(site: site, galleryID: try GalleryID(gallery)), token: try SensitiveText("synthetictoken"))
     }

@@ -58,6 +58,22 @@ private actor TagsWatchedRepo:GalleryRepository {
         return try await c.service.perform(batchID:batch.id,stepID:batch.steps[0].id,scope:c.scope)
     }
     private func wait(_ wire:TagWriteWire) async throws {for _ in 0..<1000{if await wire.waiting(){return};try await Task.sleep(for:.milliseconds(1))};throw AppError.transport(code:-1001)}
+    func testPrepareAllowsMissingFoldersButRejectsRedirectedLegacySite() async throws {
+        let c = try context([])
+        let fm = FileManager.default
+        defer { try? fm.removeItem(at: c.root) }
+        let owner = c.root.appendingPathComponent("operations").appendingPathComponent(c.scope.storage.accountID.value.uuidString)
+        let original = owner.appendingPathComponent(Site.ex.rawValue)
+        try await c.store.prepare(scope: c.scope)
+        try fm.createDirectory(at: original, withIntermediateDirectories: true)
+        try await c.store.prepare(scope: c.scope)
+        try fm.createSymbolicLink(at: owner.appendingPathComponent(Site.eh.rawValue), withDestinationURL: original)
+        do {
+            try await c.store.prepare(scope: c.scope)
+            XCTFail("A legacy site must not redirect to the sibling journal")
+        } catch AppError.accessDenied {}
+    }
+
     func testUpdateConfirmsOnlyAfterStableReceiptAndMatchingReadbackAndPromotesCache() async throws {
         let after=TagWriteRow(weight:20),c=try context([.init(body:html()),.init(body:#"{"tagid":42}"#),.init(body:html([after]))]);defer{try? FileManager.default.removeItem(at:c.root)}
         try await c.cache.save(MyTagsSnapshot(page:page(c),fetchedAt:Date()),scope:c.scope,setID:nil)

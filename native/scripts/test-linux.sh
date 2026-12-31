@@ -4,6 +4,14 @@ script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 source "$script_dir/env.sh"
 # An explicit list selects the CI gate. Preserve the original no-argument entry point.
 if (( $# == 0 )); then set -- core persistence; fi
+# Single-package entry points pass their Swift test flags after --.
+extra=()
+if [[ ${2:-} == -- ]]; then
+  package=$1
+  shift 2
+  extra=("$@")
+  set -- "$package"
+fi
 for package in "$@"; do
   case "$package" in
     core) package_dir=Packages/ErosCore ;;
@@ -15,9 +23,12 @@ for package in "$@"; do
     *) echo 'Unknown package; choose core persistence networking session services f21' >&2; exit 64 ;;
   esac
   test_options=()
+  if [[ $(uname -s) == Darwin ]]; then
+    test_options+=(--triple "arm64-apple-macosx$MACOSX_DEPLOYMENT_TARGET")
+  fi
   if [[ "$package" == services ]]; then
     # Keep unrelated suites from starving the explicit gates in the reader concurrency tests.
     test_options+=(--no-parallel)
   fi
-  swift test --package-path "$script_dir/../$package_dir" --force-resolved-versions --jobs "${EROS_TEST_JOBS:-4}" "${test_options[@]}"
+  swift test --package-path "$script_dir/../$package_dir" --force-resolved-versions --jobs "${EROS_TEST_JOBS:-4}" ${test_options[@]+"${test_options[@]}"} ${extra[@]+"${extra[@]}"}
 done

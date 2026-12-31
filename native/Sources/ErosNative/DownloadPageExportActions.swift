@@ -24,8 +24,8 @@ struct ReaderPageExportActions: View {
             Button("分享当前页", systemImage: "square.and.arrow.up") { export(saveToPhotos: false) }
             Button("保存当前页到相册", systemImage: "photo") { export(saveToPhotos: true) }
         } label: {
-            Image(systemName: busy ? "hourglass" : "square.and.arrow.up").frame(width: 48, height: 48)
-        }.buttonStyle(.plain).accessibleGlass(in: Circle()).disabled(busy || !available)
+            Image(systemName: busy ? "hourglass" : "square.and.arrow.up").frame(width: 48, height: 48).contentShape(Rectangle())
+        }.buttonStyle(.plain).disabled(busy || !available)
             .accessibilityLabel("分享或保存当前页")
             .onChange(of: busy || sharing || message != nil) { _, active in onActivityChanged(active) }
             .onDisappear {

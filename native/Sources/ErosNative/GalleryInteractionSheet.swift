@@ -51,7 +51,13 @@ struct GalleryInteractionSheet: View {
             .navigationTitle(destination.rawValue).navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement:.cancellationAction) { Button(model.busy ? "结束等待" : "关闭") { if model.busy { model.cancel() } else { dismiss() } } }
-                if destination == .tags {
+                if destination == .rating {
+                    ToolbarItem(placement:.confirmationAction) {
+                        Button("提交评分") {
+                            if let value = try? RatingMutation(steps:rating) { Task { await model.perform(.rating(value)) } }
+                        }.disabled(!model.canSubmit || model.snapshot?.ratingSteps.contains(rating) != true)
+                    }
+                } else {
                     ToolbarItem(placement: .confirmationAction) {
                         Button("刷新") { Task { await model.refresh() } }.disabled(model.busy || !model.loaded)
                     }
@@ -68,7 +74,7 @@ struct GalleryInteractionSheet: View {
             }
             .onChange(of: model.readback) { _, value in
                 if let value {
-                    if destination == .rating || model.resolvesRating { onRatingRead(value) }
+                    if model.readbackIsRating { onRatingRead(value) }
                     else { onReadback(value) }
                 }
             }
@@ -83,13 +89,14 @@ struct GalleryInteractionSheet: View {
     }
     private var verification:some View {
         Section("待确认操作") {
-            if let record=model.record { Text(verbatim:record.action.summary) }
+            if let record=model.record { Text(verbatim:record.summary) }
+            if let value = model.verificationValue { Text(verbatim:value) }
             if model.resolvesRating {
                 Button("读取当前评分") { Task { await model.refresh() } }.disabled(model.busy)
             } else {
                 Button("刷新数据并核对") { Task { await model.refresh() } }.disabled(model.busy)
-                if let url = model.websiteURL { Link("在网站核对", destination: url).appAccentTint() }
             }
+            if let url = model.websiteURL { Link("在网站核对", destination: url).appAccentTint() }
             Button("我已核对操作结果") { resolving=true }.disabled(!model.checked || model.busy)
         }
     }
@@ -110,9 +117,6 @@ struct GalleryInteractionSheet: View {
                         Label(String(format: "%.1f 星", Double(step) / 2), systemImage: "star").tag(step)
                     }
                 }.disabled(!model.canSubmit)
-                Button("提交评分") {
-                    if let value=try? RatingMutation(steps:rating) { Task { await model.perform(.rating(value)) } }
-                }.disabled(!model.canSubmit || !steps.contains(rating))
             } else if model.loaded, model.snapshot == nil, !model.unresolved {
                 Button("重新读取评分") {
                     Task {
@@ -133,7 +137,7 @@ struct GalleryInteractionSheet: View {
                 }.disabled(!model.canSubmit)
                 TextField("原文标签名",text:$original).textInputAutocapitalization(.never).autocorrectionDisabled().disabled(!model.canSubmit)
                 if !original.isEmpty && tag==nil { Text("请输入单个原文标签名，不含搜索公式或逗号，分类和名称合计不超过200字符。").font(.footnote).foregroundStyle(.secondary) }
-                Button("添加并赞成标签") { if let tag { Task { await model.perform(.tag(tag)) } } }.disabled(!model.canSubmit || tag==nil)
+                Button("添加并赞成标签") { if let tag { Task { await model.perform(.tag(tag), intent:.add) } } }.disabled(!model.canSubmit || tag==nil)
             } else { Text("当前页面未提供添加标签权限。").foregroundStyle(.secondary) }
             DisclosureGroup("已有标签投票") {
                 ForEach(model.snapshot?.tags ?? []) { item in
