@@ -29,8 +29,8 @@ struct SpreadReaderAdapter: UIViewRepresentable {
         let reader = SpreadReaderScrollView(model: model, memory: memory, autoAdvance: autoAdvance)
         let container = ReaderPagingView(reader)
         let pager = container.pager
+        memory.pager = pager
         reader.pager = pager
-        pager.showsPreviewProgress = !model.isOffline
         pager.displayedPreview = { [weak reader] in reader?.makeDisplayedPreview() }
         return container
     }
@@ -218,7 +218,8 @@ struct SpreadReaderAdapter: UIViewRepresentable {
         let index = tile.index
         guard let page = try? PageIndex(index) else { return }
         let loadStartedAt = ProcessInfo.processInfo.systemUptime
-        let loader = model.pageModel(index: page)
+        let peer = order.first { $0 != index }.flatMap { try? PageIndex($0) }
+        let loader = model.pageModel(index: page, pairedWith: peer)
         loader.mode = mode; tile.loader = loader
         // Validate even a bitmap cache hit before exposing it after foregrounding.
         tile.picture.image = retry ? nil : retainedImage

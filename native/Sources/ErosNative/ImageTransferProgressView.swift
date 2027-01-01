@@ -13,12 +13,13 @@ struct ImageTransferProgressView: View {
     }
 
     var body: some View {
-        TimelineView(.periodic(from: .now, by: 0.2)) { _ in
+        TimelineView(.periodic(from: .now, by: reduceMotion ? 0.2 : 0.08)) { _ in
             let progress = TransferProgress.shared.snapshot(owner: owner, finishedSince: loadStartedAt)
             let fraction = progress.received > 0 && !progress.isEstimated ? progress.fraction : nil
             // Only the track participates in layout. Neither label may move
             // its midpoint when the page number or percentage changes width.
             ReaderLoadingTrack(fraction: fraction, reduceMotion: reduceMotion)
+                .id(loadStartedAt)
                 .frame(width: 180, height: 4)
                 .overlay(alignment: .top) {
                     Text(pageNumber).font(.caption).monospacedDigit()
@@ -53,6 +54,7 @@ private struct ReaderLoadingTrack: View {
                 if let fraction {
                     Capsule().fill(.tint)
                         .frame(width: geometry.size.width * min(1, max(0, fraction)))
+                        .animation(reduceMotion ? nil : .linear(duration: 0.1), value: fraction)
                 } else if reduceMotion {
                     Capsule().fill(.tint)
                         .frame(width: geometry.size.width * 0.3)

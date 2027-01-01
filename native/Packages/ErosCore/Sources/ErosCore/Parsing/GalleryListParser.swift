@@ -88,7 +88,8 @@ public struct GalleryListParser: Sendable {
                     let style = try HTMLParsing.attr(card.select(".gl5t .ir[style]").first(), "style")
                     return try GallerySummary(reference: reference, title: title,
                         coverURL: policy.mediaURL(cover, base: response.finalURL), category: category,
-                        pageCount: count, rating: Self.rating(style), listTags: Self.tags(card), postedAt: Self.postedAt(card, dates: dates, selector: ".gl5t [id^=posted], .gl5t > div > div"))
+                        pageCount: count, rating: Self.rating(style), listTags: Self.tags(card), postedAt: Self.postedAt(card, dates: dates, selector: ".gl5t [id^=posted], .gl5t > div > div"),
+                        coverSize: Self.coverSize(img))
                 }
                 let navigation = try HTMLParsing.pagination(doc, response: response, context: context, policy: policy)
                 return try PagedResult(items: items, context: context, next: navigation.next, previous: navigation.previous, totalCount: Self.totalCount(doc))
@@ -114,7 +115,8 @@ public struct GalleryListParser: Sendable {
                 let style = try HTMLParsing.attr(row.select("td.gl2c .ir[style]").first(), "style")
                 items.append(try GallerySummary(reference: reference, title: title,
                     coverURL: policy.mediaURL(cover, base: response.finalURL), category: category,
-                    uploader: uploader, pageCount: count, rating: Self.rating(style), listTags: Self.tags(row), postedAt: Self.postedAt(row, dates: dates, selector: "td.gl2c [id^=posted], td.gl2c > div:nth-child(2) > div")))
+                    uploader: uploader, pageCount: count, rating: Self.rating(style), listTags: Self.tags(row), postedAt: Self.postedAt(row, dates: dates, selector: "td.gl2c [id^=posted], td.gl2c > div:nth-child(2) > div"),
+                    coverSize: Self.coverSize(img)))
             }
             // An empty table without the verified structural marker remains an unknown layout.
             guard !items.isEmpty else { throw AppError.parseMismatch }
@@ -122,6 +124,19 @@ public struct GalleryListParser: Sendable {
             return try PagedResult(items: items, context: context, next: navigation.next, previous: navigation.previous, totalCount: Self.totalCount(doc))
         }
     }
+    static func coverSize(_ image: Element?) throws -> PixelSize? {
+        let style = try HTMLParsing.attr(image, "style") ?? ""
+        func dimension(_ name: String) throws -> Int? {
+            if let value = try HTMLParsing.capture(style, #"(?:^|;)\s*\#(name)\s*:\s*(\d+)px\s*(?:;|$)"#) {
+                return Int(value)
+            }
+            return try HTMLParsing.attr(image, name).flatMap(Int.init)
+        }
+        guard let width = try dimension("width"), let height = try dimension("height"),
+              (1...20_000).contains(width), (1...20_000).contains(height) else { return nil }
+        return try PixelSize(width: width, height: height)
+    }
+
     private func galleryURL(_ href: String, base: URL, site: Site, sharedFavoriteLinks: Bool) throws -> URL {
         if sharedFavoriteLinks, let url = try? policy.siteURL(href, base: base, site: site == .eh ? .ex : .eh) {
             return url

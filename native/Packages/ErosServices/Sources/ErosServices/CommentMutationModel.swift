@@ -73,6 +73,7 @@ import ErosNetworking
     private func reportSaveFailure(_ error: Error) {
         if error is DraftConflict {
             conflict = true
+            OperationObservation.emit(.draftConflict)
             message = "另一页已更改草稿。请先复制当前输入，核对最新草稿后再编辑。"
             AppLog.shared.scheduleOperation(area:"comments", phase:"save", outcome:.failed(.init("COMMENT_DRAFT_CONFLICT")))
         } else if error as? CommentMutationError == .pending {

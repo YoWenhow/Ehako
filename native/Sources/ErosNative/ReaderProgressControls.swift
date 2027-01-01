@@ -330,7 +330,18 @@ private struct ReaderThumbnailImage: View {
             let key = loadKey
             guard key.visible, !key.blocked, let page = try? PageIndex(index) else { return }
             do {
-                // A fast sweep over the bar skips previews that never settle on screen.
+                // Debounce only work that could start IO during a fast sweep.
+                if case let .online(document, loader) = source,
+                   let item = await document.cachedPage(at: page), let thumb = item.thumbnail {
+                    let bitmap = PreviewBitmapKey(url: thumb.url, scope: document.scope, size: thumb.size,
+                        offset: thumb.horizontalOffset, imagePageURL: item.pageURL)
+                    if PreviewBitmaps.shared.memory.entry(for: bitmap).value != nil {
+                        guard !Task.isCancelled, key == loadKey else { return }
+                        preview = .online(item, loader, document.scope)
+                        presentedKey = key
+                        return
+                    }
+                }
                 try await Task.sleep(for: .milliseconds(150))
                 let result: Preview?
                 switch source {

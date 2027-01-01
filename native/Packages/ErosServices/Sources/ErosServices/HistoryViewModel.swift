@@ -137,6 +137,7 @@ public struct HistoryEntry: Identifiable, Equatable, Sendable {
             guard !(error is CancellationError) else { return }
             if ticket == revision {
                 mayResolveTitles = false
+                if committedChange != nil { OperationObservation.emit(.refreshFailure) }
                 self.error = error as? AppError ?? .unsupportedContent
                 if self.error == .staleSession { invalidateSession() }
             }
@@ -157,6 +158,21 @@ public struct HistoryEntry: Identifiable, Equatable, Sendable {
     public func isAwaitingMetadata(for entry: HistoryEntry) -> Bool {
         mayResolveTitles && entry.summary.sourceTitles == nil && entry.progress.scope == scope.storage &&
             !completedMetadata.contains(entry.id) && !metadataFailures.contains(entry.id)
+    }
+
+    /// Backfill old summaries without changing progress or republishing the list as covers arrive.
+    public func rememberCoverSize(_ size: PixelSize, for entry: HistoryEntry) async {
+        let original = entry.progress.scope
+        guard entry.summary.coverSize == nil, let url = entry.summary.coverURL,
+              original.accountID == scope.storage.accountID else { return }
+        let reference = entry.summary.reference.onSite(original.site)
+        do {
+            try await sessions.check(scope)
+            try Task.checkCancellation()
+            try await database.fillCoverSize(size, url: url, reference: reference, scope: original)
+        } catch {
+            // An optional layout hint never interrupts reading or changes metadata retry state.
+        }
     }
 
     /// Only visible rows missing tags or source titles are queued, one at a time; progress is unchanged.
@@ -196,7 +212,8 @@ public struct HistoryEntry: Identifiable, Equatable, Sendable {
                 category: fresh.category ?? old.category, uploader: fresh.uploader ?? old.uploader, pageCount: old.pageCount,
                 rating: fresh.rating ?? old.rating, listTags: detail.tags, postedAt: fresh.postedAt ?? old.postedAt,
                 sourceTitles: detail.sourceTitles ?? fresh.sourceTitles ?? old.sourceTitles,
-                webtoonTagged: fresh.knownWebtoon ?? old.knownWebtoon)
+                webtoonTagged: fresh.knownWebtoon ?? old.knownWebtoon,
+                coverSize: fresh.coverSize ?? (fresh.coverURL == nil || fresh.coverURL == old.coverURL ? old.coverSize : nil))
             try await database.saveGallery(summary, scope: scope.storage)
             try await sessions.check(scope)
             guard pass == metadataPass, let index = items.firstIndex(where: { $0.id == id }) else { return }

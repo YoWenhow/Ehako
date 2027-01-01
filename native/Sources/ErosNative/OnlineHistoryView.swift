@@ -68,8 +68,8 @@ struct OnlineHistoryView: View {
                 Button("重试搜索") { Task { await history.search(term) } }
             }
             if case let .mosaic(style, columns) = presentation, !visibleItems.isEmpty {
-                GalleryMosaicLayout(style: style, columns: columns) {
-                    ForEach(visibleItems) { entry in
+                GalleryMosaicLayout(style: style, columns: columns, items: visibleItems.map(\.summary), scope: history.scope, viewport: viewport) { range in
+                    ForEach(visibleItems[range], id: \.summary.reference.key) { entry in
                         let scope = history.scope
                         let reference = entry.summary.reference
                         let source = DetailTransitionSource(item: .gallery(reference.key), namespace: detailNamespace)
@@ -88,8 +88,8 @@ struct OnlineHistoryView: View {
                         }
                         .accessibilityAction(named: "继续阅读", resume)
                         .accessibilityAction(named: "删除历史", remove)
-                        .modifier(VisibleHistoryMetadata(history: history, galleryID: entry.id))
-                        .background(GalleryFeedScrollAnchor(viewport: viewport, key: entry.summary.reference.key, presentation: presentation))
+                        .modifier(VisibleHistoryMetadata(history: history, entry: entry))
+                        .modifier(GalleryFeedScrollAnchor(viewport: viewport, key: entry.summary.reference.key, presentation: presentation))
                     }
                 }
                 .background(NativeMainScrollAnchor())
@@ -117,7 +117,8 @@ struct OnlineHistoryView: View {
                         }.font(.caption2).foregroundStyle(.secondary)
                     }.modifier(GalleryListRowStyle(showsSeparator: entry.id != visibleItems.last?.id))
                     .background(NativeMainScrollAnchor())
-                    .background(GalleryFeedScrollAnchor(viewport: viewport, key: entry.summary.reference.key, presentation: .list))
+                    .modifier(VisibleHistoryMetadata(history: history, entry: entry))
+                    .modifier(GalleryFeedScrollAnchor(viewport: viewport, key: entry.summary.reference.key, presentation: .list))
                     .id(entry.summary.reference.key)
                     .background {
                         // Same background action pattern as downloads: gaps and progress continue reading.
@@ -127,8 +128,6 @@ struct OnlineHistoryView: View {
                     }
                     .listRowInsets(EdgeInsets(top: 4, leading: 12, bottom: 4, trailing: 12))
                     .listRowSeparator(.hidden).listRowBackground(Color.clear)
-                    .task(id: history.metadataPass) { history.requestMetadata(entry.id) }
-                    .onDisappear { history.cancelQueuedMetadata(entry.id) }
                     .swipeActions(allowsFullSwipe: false) {
                         Button("删除", role: .destructive) { removing = entry.id }
                     }
@@ -224,17 +223,22 @@ struct OnlineHistoryView: View {
 
 private struct VisibleHistoryMetadata: ViewModifier {
     let history: HistoryViewModel
-    let galleryID: GalleryID
-    @State private var isVisible = false
+    let entry: HistoryEntry
+    private var galleryID: GalleryID { entry.id }
+    @Environment(\.galleryCoverSlot) private var slot
 
     func body(content: Content) -> some View {
+        let pass = slot?.admitsMetadata == true ? history.metadataPass : nil
+        let measured = entry.summary.coverSize == nil ? slot?.measured : nil
         content
-            .onScrollVisibilityChange(threshold: 0.01) { visible in
-                isVisible = visible
-                if !visible { history.cancelQueuedMetadata(galleryID) }
+            .task(id: measured) {
+                if let measured, measured.url == entry.summary.coverURL {
+                    await history.rememberCoverSize(measured.size, for: entry)
+                }
             }
-            .task(id: isVisible ? history.metadataPass : nil) {
-                if isVisible { history.requestMetadata(galleryID) }
+            .onChange(of: pass, initial: true) { _, current in
+                if current != nil { history.requestMetadata(galleryID) }
+                else { history.cancelQueuedMetadata(galleryID) }
             }
             .onDisappear { history.cancelQueuedMetadata(galleryID) }
     }

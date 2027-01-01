@@ -29,7 +29,8 @@ public struct GalleryDetailParser: Sendable {
                 }
             }
             let count = try HTMLParsing.count(metadata["Length:"])
-            let style = try HTMLParsing.attr(doc.select("#gd1 > div").first(), "style")
+            let artwork = try doc.select("#gd1 > div").first()
+            let style = try HTMLParsing.attr(artwork, "style")
             let cover = try style.flatMap { try HTMLParsing.capture($0, #"url\(\s*['"]?([^'")]+)"#) }
             let ratingText = try HTMLParsing.text(doc.select("#rating_label").first())
             var rating: Double?
@@ -55,7 +56,8 @@ public struct GalleryDetailParser: Sendable {
                 coverURL: policy.mediaURL(cover, base: response.finalURL),
                 category: HTMLParsing.text(doc.select("#gdc > div").first()),
                 uploader: HTMLParsing.text(doc.select("#gdn > a").first()), pageCount: count, rating: rating, listTags: tags.isEmpty ? nil : tags, postedAt: metadata["Posted:"].flatMap { formatter.date(from: $0) }, sourceTitles: sourceTitles,
-                webtoonTagged: hasTagList ? WebtoonTag.matches(tags) : nil)
+                webtoonTagged: hasTagList ? WebtoonTag.matches(tags) : nil,
+                coverSize: cover == nil ? nil : GalleryListParser.coverSize(artwork))
             let pageNumbers = try doc.select("table.ptt td").array().compactMap { cell -> Int? in
                 guard let text = try HTMLParsing.text(cell), let number = Int(text), number > 0 else { return nil }
                 return number

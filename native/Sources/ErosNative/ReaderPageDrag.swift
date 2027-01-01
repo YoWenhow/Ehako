@@ -1,5 +1,6 @@
 import UIKit
 import QuartzCore
+import Observation
 import ErosCore
 import ErosServices
 
@@ -30,6 +31,11 @@ import ErosServices
 }
 
 @MainActor final class ReaderHorizontalPager: NSObject, UIGestureRecognizerDelegate {
+    // SwiftUI needs only the start and end of a turn, not each frame's position.
+    @MainActor @Observable final class Turn {
+        fileprivate(set) var inProgress = false
+    }
+    let turn = Turn()
     let viewport = UIView()
     private let reader: UIScrollView
     private let current = UIView()
@@ -42,7 +48,6 @@ import ErosServices
     var commit: (Int) -> Bool = { _ in false }
     var dismiss: () -> Void = {}
     var interaction: () -> Void = {}
-    var showsPreviewProgress = true
 
     private var track: ReaderPagingTrack?
     private var displayedPage: Int?
@@ -120,7 +125,7 @@ import ErosServices
 
     func contentDidUpdate(ready: Bool) {
         guard ready, active else { return }
-        if arrival.prepared != nil { arrival.show(nil) }
+        arrival.reset(for: nil)
         warmCachedPreviews()
     }
 
@@ -137,6 +142,7 @@ import ErosServices
         active = false
         reportedPage = nil
         if dismissalCommitted {
+            arrival.task?.cancel()
             stopSettlementFrames()
             for slot in slots.values { slot.task?.cancel() }
             return
@@ -173,6 +179,7 @@ import ErosServices
     }
 
     private func interrupt() {
+        turn.inProgress = false
         changingTrack = true
         stopSettlementFrames()
         for pan in [pagePan, dismissPan] where pan.state == .began || pan.state == .changed {
@@ -211,13 +218,19 @@ import ErosServices
         let previousIndex = liveIndex
         let outgoing = nearby?.contains(previousIndex) == true ? (arrival.prepared ?? displayedPreview()) : nil
         UIView.performWithoutAnimation {
-            arrival.show(nil)
+            // The live page joins this decode. Recycling the old slot must not
+            // cancel its last network consumer between the two UI updates.
+            arrival.reset(for: nil)
+            if let slot = slots[index], slot.requested {
+                arrival.task = slot.task
+                slot.task = nil
+            }
             recycleSlot(at: index)
             liveIndex = index
             placeLiveReader()
             refreshSlots(force: true)
             if let outgoing { slots[previousIndex]?.show(outgoing) }
-            if incoming?.hasImage == true { arrival.show(incoming) }
+            if let incoming, incoming.hasImage, !incoming.isPartial { arrival.show(incoming) }
         }
     }
 
@@ -247,7 +260,14 @@ import ErosServices
     private func clearPreviews() {
         for index in Array(slots.keys) { recycleSlot(at: index) }
         nearby = nil
-        arrival.show(nil)
+        arrival.reset(for: nil)
+    }
+
+    func bitmapPrepared(for page: PageIndex) {
+        guard active, let index = track?.index(for: page.value), let slot = slots[index],
+              slot.task == nil, !slot.requested else { return }
+        slot.attemptedCache = false
+        request(slot, cachedOnly: true)
     }
 
     private func warmCachedPreviews() {
@@ -284,6 +304,7 @@ import ErosServices
     }
 
     private func renderMotion() {
+        turn.inProgress = motion.isDragging || motion.isSettling
         moveViewport()
         refreshSlots()
         guard let visible = track?.visibleIndices(at: motion.position) else { return }
@@ -357,13 +378,12 @@ import ErosServices
     }
 
     private func request(_ slot: ReaderPagePreviewSlot, cachedOnly: Bool) {
-        guard let index = slot.index, slot.prepared == nil, !slot.requested,
+        guard let index = slot.index, slot.prepared?.isPartial != false, !slot.requested,
               !cachedOnly || !slot.attemptedCache,
               let spread = track?.position(at: index)?.spread else { return }
         slot.attemptedCache = true
         slot.requested = !cachedOnly
         slot.task?.cancel()
-        if !cachedOnly && showsPreviewProgress { slot.showProgress() }
         let load = preview
         slot.task = Task(priority: cachedOnly ? .utility : nil) { [weak self, weak slot] in
             let result = await load(spread, cachedOnly)
@@ -426,7 +446,6 @@ import ErosServices
 private final class ReaderPagePreviewSlot: UIView {
     private(set) var index: Int?
     private(set) var prepared: ReaderAdjacentPreview?
-    private let spinner = UIActivityIndicatorView(style: .medium)
     var task: Task<Void, Never>?
     var attemptedCache = false
     var requested = false
@@ -437,9 +456,6 @@ private final class ReaderPagePreviewSlot: UIView {
         isUserInteractionEnabled = false
         accessibilityElementsHidden = true
         clipsToBounds = true
-        spinner.center = CGPoint(x: bounds.midX, y: bounds.midY)
-        spinner.autoresizingMask = [.flexibleLeftMargin, .flexibleRightMargin, .flexibleTopMargin, .flexibleBottomMargin]
-        addSubview(spinner)
         isHidden = true
     }
 
@@ -454,10 +470,6 @@ private final class ReaderPagePreviewSlot: UIView {
         show(nil)
     }
 
-    func showProgress() {
-        spinner.startAnimating()
-    }
-
     func show(_ preview: ReaderAdjacentPreview?) {
         prepared?.removeFromSuperview()
         prepared = preview
@@ -466,7 +478,6 @@ private final class ReaderPagePreviewSlot: UIView {
             preview.autoresizingMask = [.flexibleWidth, .flexibleHeight]
             addSubview(preview)
         }
-        spinner.stopAnimating()
         isHidden = index == nil && preview == nil
     }
 }
@@ -475,10 +486,12 @@ private final class ReaderPagePreviewSlot: UIView {
     struct Page { let image: UIImage?; let ratio: CGFloat; let message: String? }
     private let ratios: [Double]
     let hasImage: Bool
+    let isPartial: Bool
     private var cells: [UIView] = []
     init(pages: [Page]) {
         ratios = pages.map { Double($0.ratio) }
         hasImage = pages.contains { $0.image != nil }
+        isPartial = pages.contains { $0.image == nil && $0.message == nil }
         super.init(frame: .zero)
         backgroundColor = .systemBackground; isUserInteractionEnabled = false; clipsToBounds = true
         for page in pages {
@@ -487,7 +500,7 @@ private final class ReaderPagePreviewSlot: UIView {
                 cell.contentMode = .scaleAspectFit; cells.append(cell); addSubview(cell)
             } else {
                 let cell = UILabel()
-                cell.text = page.message ?? "正在加载…"; cell.textAlignment = .center
+                cell.text = page.message; cell.textAlignment = .center
                 cell.numberOfLines = 0; cell.textColor = .secondaryLabel
                 cells.append(cell); addSubview(cell)
             }

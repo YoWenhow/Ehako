@@ -45,8 +45,8 @@ struct LocalFavoritesView: View {
                 Button("重试搜索") { Task { await model.search(titleQuery) } }
             }
             if case let .mosaic(style, columns) = presentation, !visibleItems.isEmpty {
-                GalleryMosaicLayout(style: style, columns: columns) {
-                    ForEach(visibleItems, id: \.summary.reference.key) { item in
+                GalleryMosaicLayout(style: style, columns: columns, items: visibleItems.map(\.summary), scope: model.scope, viewport: viewport) { range in
+                    ForEach(visibleItems[range], id: \.summary.reference.key) { item in
                         let key = item.summary.reference.key
                         let source = DetailTransitionSource(item: .gallery(key), namespace: detailNamespace)
                         GalleryMosaicTile(summary: item.summary, scope: model.scope, previews: previews, style: style,
@@ -56,7 +56,7 @@ struct LocalFavoritesView: View {
                         }
                         .accessibilityAction(named: "移除本地收藏") { remove(item.summary) }
                         .disabled(model.pending.contains(key.galleryID))
-                        .background(GalleryFeedScrollAnchor(viewport: viewport, key: item.summary.reference.key, presentation: presentation))
+                        .modifier(GalleryFeedScrollAnchor(viewport: viewport, key: item.summary.reference.key, presentation: presentation))
                     }
                 }
                 .background(NativeMainScrollAnchor())
@@ -73,7 +73,7 @@ struct LocalFavoritesView: View {
                         CompactGalleryRow(summary: item.summary, previews: previews, scope: model.scope, downloadStatus: status, detailSource: source)
                             .modifier(GalleryListRowStyle(showsSeparator: item.summary.reference.key != visibleItems.last?.summary.reference.key))
                     }.buttonStyle(.plain).galleryDownloadAccessibility(status).background(NativeMainScrollAnchor())
-                    .background(GalleryFeedScrollAnchor(viewport: viewport, key: item.summary.reference.key, presentation: .list))
+                    .modifier(GalleryFeedScrollAnchor(viewport: viewport, key: item.summary.reference.key, presentation: .list))
                     .id(item.summary.reference.key)
                     .listRowInsets(EdgeInsets(top:4,leading:12,bottom:4,trailing:12))
                     .listRowSeparator(.hidden).listRowBackground(Color.clear)

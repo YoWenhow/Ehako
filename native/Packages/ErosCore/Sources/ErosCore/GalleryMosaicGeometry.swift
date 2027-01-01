@@ -30,7 +30,8 @@ public struct GalleryMosaicGeometry: Equatable, Sendable {
         return max(0, (width - CGFloat(columns - 1) * style.spacing) / CGFloat(columns))
     }
 
-    public init(width: CGFloat, columns: Int, style: GalleryMosaicStyle, itemHeights: [CGFloat]) {
+    public init(width: CGFloat, columns: Int, style: GalleryMosaicStyle, itemHeights: [CGFloat],
+                placementRatios: [CGFloat]? = nil) {
         let columnWidth = Self.columnWidth(in: width, columns: columns, style: style)
         guard columnWidth > 0, !itemHeights.isEmpty else {
             frames = []
@@ -57,9 +58,14 @@ public struct GalleryMosaicGeometry: Equatable, Sendable {
             height = y - style.spacing
         case .waterfall:
             var nextY = Array(repeating: CGFloat.zero, count: columns)
-            for itemHeight in heights {
-                // Use the first shortest column to resolve ties in source order.
-                let column = nextY.indices.min { nextY[$0] < nextY[$1] } ?? 0
+            // Pick columns from the first known footprints. Late measurements
+            // can resize a tile and its column without moving tiles across columns.
+            var projected = nextY
+            for (index, itemHeight) in heights.enumerated() {
+                let column = projected.indices.min { projected[$0] < projected[$1] } ?? 0
+                let ratio = placementRatios?.count == heights.count ? placementRatios?[index] : nil
+                let estimate = ratio.flatMap { $0.isFinite && $0 > 0 ? columnWidth / $0 : nil }
+                projected[column] += (estimate ?? itemHeight) + style.spacing
                 placements.append(CGRect(x: CGFloat(column) * step, y: nextY[column],
                                          width: columnWidth, height: itemHeight))
                 nextY[column] += itemHeight + style.spacing
@@ -67,6 +73,15 @@ public struct GalleryMosaicGeometry: Equatable, Sendable {
             height = (nextY.max() ?? style.spacing) - style.spacing
         }
         frames = placements
+    }
+
+    /// Keep a complete source interval even when adjacent columns grow at different rates.
+    public func visibleRange(in band: ClosedRange<CGFloat>, columns: Int) -> Range<Int> {
+        guard columns > 0, let first = frames.firstIndex(where: { $0.maxY >= band.lowerBound }),
+              let last = frames.lastIndex(where: { $0.minY <= band.upperBound }), first <= last else { return 0..<0 }
+        let start = first / columns * columns
+        let end = min(frames.count, (last / columns + 1) * columns)
+        return start..<end
     }
 
     public static func imageAspectRatio(_ image: PixelSize?) -> CGFloat {

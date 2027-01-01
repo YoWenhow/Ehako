@@ -2,16 +2,18 @@ import Foundation
 import ErosCore
 
 private extension GallerySummary {
-    func fillingStoredFields(pageCount column: SQLValue, titles: GallerySourceTitles?, webtoonTagged: Bool?) throws -> Self {
+    func fillingStoredFields(pageCount column: SQLValue, titles: GallerySourceTitles?, webtoonTagged: Bool?, previous: GallerySummary? = nil) throws -> Self {
         var count = pageCount
         if count == nil, case .integer(let stored) = column {
             guard let value = Int(exactly: stored), value >= 0 else { throw PersistenceError.corruptRecord }
             count = try NonnegativeCount(value)
         }
-        guard count != pageCount || titles != sourceTitles || webtoonTagged != self.webtoonTagged else { return self }
+        let sameCover = coverURL != nil && previous?.reference == reference && previous?.coverURL == coverURL
+        let size = coverSize ?? (sameCover ? previous?.coverSize : nil)
+        guard count != pageCount || titles != sourceTitles || webtoonTagged != self.webtoonTagged || size != coverSize else { return self }
         return try Self(reference: reference, title: title, coverURL: coverURL, category: category,
             uploader: uploader, pageCount: count, rating: rating, listTags: listTags, postedAt: postedAt,
-            sourceTitles: titles, webtoonTagged: webtoonTagged)
+            sourceTitles: titles, webtoonTagged: webtoonTagged, coverSize: size)
     }
 }
 
@@ -166,23 +168,38 @@ public actor SQLiteDatabase {
         guard scope.site == summary.reference.key.site else { throw AppError.scopeMismatch }
         let id = summary.reference.key.galleryID
         var stored = summary
-        if summary.pageCount == nil || summary.sourceTitles == nil || summary.knownWebtoon == nil,
+        if summary.pageCount == nil || summary.sourceTitles == nil || summary.knownWebtoon == nil || (summary.coverURL != nil && summary.coverSize == nil),
            let row = try galleryRow(id, scope: scope) {
             var previous: GallerySummary?
             if case .blob = row[0] {
                 if summary.sourceTitles == nil {
                     previous = try galleryPayload(row, id: id, scope: scope)
-                } else if summary.knownWebtoon == nil {
+                } else if summary.knownWebtoon == nil || summary.coverSize == nil {
                     // An optional detection hint must not prevent refreshing a corrupt older summary.
                     previous = try? galleryPayload(row, id: id, scope: scope)
                 }
             }
             stored = try summary.fillingStoredFields(pageCount: row[1], titles: summary.sourceTitles ?? previous?.sourceTitles,
-                webtoonTagged: summary.knownWebtoon ?? previous?.knownWebtoon)
+                webtoonTagged: summary.knownWebtoon ?? previous?.knownWebtoon, previous: previous)
         }
         try connection.execute("INSERT INTO galleries(account,site,gid,pageCount,payload) VALUES (?,?,?,?,?) ON CONFLICT(account,site,gid) DO UPDATE SET pageCount=COALESCE(excluded.pageCount,galleries.pageCount),payload=excluded.payload",
             key(scope,summary.reference.key.galleryID) + [stored.pageCount.map { .integer(Int64($0.value)) } ?? .null, try blob(stored)])
     }
+    /// A late cover can only fill a missing hint on the same stored edition and URL.
+    public func fillCoverSize(_ size: PixelSize, url: URL, reference: GalleryReference, scope: StorageScope) throws {
+        try Task.checkCancellation()
+        let id = reference.key.galleryID
+        guard scope.site == reference.key.site,
+              let saved = try gallery(galleryID: id, scope: scope), saved.reference == reference,
+              saved.coverURL == url, saved.coverSize == nil else { return }
+        let updated = try GallerySummary(reference: saved.reference, title: saved.title, coverURL: url,
+            category: saved.category, uploader: saved.uploader, pageCount: saved.pageCount, rating: saved.rating,
+            listTags: saved.listTags, postedAt: saved.postedAt, sourceTitles: saved.sourceTitles,
+            webtoonTagged: saved.webtoonTagged, completeRuleTags: saved.completeRuleTags, coverSize: size)
+        try connection.execute("UPDATE galleries SET payload=? WHERE account=? AND site=? AND gid=?",
+            [try blob(updated)] + key(scope, id))
+    }
+
     /// Fill the title fields of an existing record without replacing its canonical metadata.
     public func fillGallerySourceTitles(_ titles: GallerySourceTitles, reference: GalleryReference, scope: StorageScope) throws {
         guard let saved = try gallery(galleryID: reference.key.galleryID, scope: scope),

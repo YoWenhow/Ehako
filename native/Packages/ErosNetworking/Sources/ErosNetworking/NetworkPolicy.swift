@@ -410,6 +410,7 @@ public struct HTTPClient: Sendable {
             try Task.checkCancellation()
             var serverDelay: TimeInterval?
             do {
+                OperationObservation.emit(.request(write: request.method == .post))
                 let response = try await transport.send(request: request)
                 try Task.checkCancellation()
                 let now = await clock.now()

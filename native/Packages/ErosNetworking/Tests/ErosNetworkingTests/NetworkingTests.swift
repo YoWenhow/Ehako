@@ -708,6 +708,30 @@ final class NetworkingTests: XCTestCase {
             XCTAssertEqual($0 as? ArchiveFileTransportError,.tooLarge)
         }
     }
+    func testPooledMediaRoutesConcurrentResponsesAndByteProgressByRequest() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [StubProtocol.self]
+        let transport = BoundedImageTransport(policy: policy, maximumBytes: 32, configuration: config)
+        let requests = (0...1).map { i in
+            request(url: "https://cdn.example.invalid/reader\(i)", headers: ["Accept":"image/*", "Range":"bytes=\(i)-"])
+        }
+        let owners = try (0...1).map { TransferOwner.reader(scope, try GalleryID(400), try PageIndex($0)) }
+        for (req, owner) in zip(requests, owners) { TransferProgress.shared.begin(id: req.id.uuidString, owner: owner) }
+        defer { for req in requests { TransferProgress.shared.finish(id: req.id.uuidString) } }
+        StubProtocol.state.reset([], ranges: [
+            "bytes=0-": (200, ["Content-Length":"3"], Data([0, 1, 2])),
+            "bytes=1-": (200, ["Content-Length":"2"], Data([3, 4]))
+        ])
+        async let left = transport.send(request: requests[0])
+        async let right = transport.send(request: requests[1])
+        let results = try await [left, right]
+        XCTAssertEqual(results.map(\.requestID), requests.map(\.id))
+        XCTAssertEqual(results.map(\.body), [Data([0, 1, 2]), Data([3, 4])])
+        XCTAssertEqual(owners.map { TransferProgress.shared.snapshot(owner: $0).received }, [3, 2])
+        XCTAssertEqual(owners.map { TransferProgress.shared.snapshot(owner: $0).fraction }, [1, 1])
+        XCTAssertTrue(StubProtocol.state.captured().allSatisfy { !$0.httpShouldHandleCookies })
+    }
+
     func testBoundedImageTransportLimitsKnownAndUnknownLength() async throws {
         let config = URLSessionConfiguration.ephemeral; config.protocolClasses = [StubProtocol.self]
         let transport = BoundedImageTransport(policy: policy, maximumBytes: 8, configuration: config)

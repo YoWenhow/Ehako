@@ -37,6 +37,8 @@ public struct GallerySummary: Codable, Equatable, Sendable {
     public let reference: GalleryReference
     public let title: String
     public let coverURL: URL?
+    /// Optional list-page footprint. Decoded dimensions take precedence.
+    public let coverSize: PixelSize?
     public let category: String?
     public let uploader: String?
     public let pageCount: NonnegativeCount?
@@ -54,11 +56,12 @@ public struct GallerySummary: Codable, Equatable, Sendable {
         webtoonTagged ?? (WebtoonTag.matches(listTags ?? []) ? true : nil)
     }
 
-    public init(reference: GalleryReference, title: String, coverURL: URL? = nil, category: String? = nil, uploader: String? = nil, pageCount: NonnegativeCount? = nil, rating: Double? = nil, listTags: [TagGroup]? = nil, postedAt: Date? = nil, sourceTitles: GallerySourceTitles? = nil, webtoonTagged: Bool? = nil, completeRuleTags: [TagGroup]? = nil) throws {
+    public init(reference: GalleryReference, title: String, coverURL: URL? = nil, category: String? = nil, uploader: String? = nil, pageCount: NonnegativeCount? = nil, rating: Double? = nil, listTags: [TagGroup]? = nil, postedAt: Date? = nil, sourceTitles: GallerySourceTitles? = nil, webtoonTagged: Bool? = nil, completeRuleTags: [TagGroup]? = nil, coverSize: PixelSize? = nil) throws {
         guard !title.isEmpty, rating?.isFinite != false else { throw AppError.invalidInput }
         self.reference = reference
         self.title = title
         self.coverURL = coverURL
+        self.coverSize = coverSize
         self.category = category
         self.uploader = uploader
         self.pageCount = pageCount
@@ -73,24 +76,24 @@ public struct GallerySummary: Codable, Equatable, Sendable {
         if reference.key.site == site { return self }
         return try Self(reference: reference.onSite(site), title: title, coverURL: coverURL, category: category,
             uploader: uploader, pageCount: pageCount, rating: rating, listTags: listTags, postedAt: postedAt,
-            sourceTitles: sourceTitles, webtoonTagged: webtoonTagged, completeRuleTags: completeRuleTags)
+            sourceTitles: sourceTitles, webtoonTagged: webtoonTagged, completeRuleTags: completeRuleTags, coverSize: coverSize)
     }
     public func withRating(_ rating: Double) throws -> Self {
         try Self(reference: reference, title: title, coverURL: coverURL, category: category,
             uploader: uploader, pageCount: pageCount, rating: rating, listTags: listTags, postedAt: postedAt,
-            sourceTitles: sourceTitles, webtoonTagged: webtoonTagged, completeRuleTags: completeRuleTags)
+            sourceTitles: sourceTitles, webtoonTagged: webtoonTagged, completeRuleTags: completeRuleTags, coverSize: coverSize)
     }
     public func withWebtoonTag(_ present: Bool) throws -> Self {
         try Self(reference: reference, title: title, coverURL: coverURL, category: category,
             uploader: uploader, pageCount: pageCount, rating: rating, listTags: listTags, postedAt: postedAt,
-            sourceTitles: sourceTitles, webtoonTagged: present, completeRuleTags: completeRuleTags)
+            sourceTitles: sourceTitles, webtoonTagged: present, completeRuleTags: completeRuleTags, coverSize: coverSize)
     }
     public func withCompleteRuleTags(_ tags: [TagGroup]) throws -> Self {
         try Self(reference: reference, title: title, coverURL: coverURL, category: category,
             uploader: uploader, pageCount: pageCount, rating: rating, listTags: listTags, postedAt: postedAt,
-            sourceTitles: sourceTitles, webtoonTagged: webtoonTagged, completeRuleTags: tags)
+            sourceTitles: sourceTitles, webtoonTagged: webtoonTagged, completeRuleTags: tags, coverSize: coverSize)
     }
-    private enum CodingKeys: String, CodingKey { case reference, title, coverURL, category, uploader, pageCount, rating, listTags, postedAt, sourceTitles, webtoonTagged, completeRuleTags }
+    private enum CodingKeys: String, CodingKey { case reference, title, coverURL, coverSize, category, uploader, pageCount, rating, listTags, postedAt, sourceTitles, webtoonTagged, completeRuleTags }
     public init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         try self.init(
@@ -105,7 +108,8 @@ public struct GallerySummary: Codable, Equatable, Sendable {
             postedAt: try c.decodeIfPresent(Date.self, forKey: .postedAt),
             sourceTitles: try c.decodeIfPresent(GallerySourceTitles.self, forKey: .sourceTitles),
             webtoonTagged: try c.decodeIfPresent(Bool.self, forKey: .webtoonTagged),
-            completeRuleTags: try c.decodeIfPresent([TagGroup].self, forKey: .completeRuleTags)
+            completeRuleTags: try c.decodeIfPresent([TagGroup].self, forKey: .completeRuleTags),
+            coverSize: try c.decodeIfPresent(PixelSize.self, forKey: .coverSize)
         )
     }
 }

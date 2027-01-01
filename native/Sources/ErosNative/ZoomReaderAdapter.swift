@@ -16,7 +16,6 @@ struct ZoomReaderAdapter: UIViewRepresentable {
     let pagingTrack: ReaderPagingTrack?
     let onSwipe: (Int) -> Bool
     let adjacent: (ReaderSpread, _ cachedOnly: Bool) async -> ReaderAdjacentPreview?
-    let showsPreviewProgress: Bool
     let onDismiss: () -> Void
     let onInteraction: () -> Void
     let blockedLoader: ReaderViewModel?
@@ -41,6 +40,7 @@ struct ZoomReaderAdapter: UIViewRepresentable {
         view.addGestureRecognizer(single); view.addGestureRecognizer(double)
         let container = ReaderPagingView(view)
         let pager = container.pager
+        memory.pager = pager
         let coordinator = context.coordinator
         coordinator.pager = pager
         pager.preview = { [weak coordinator] in await coordinator?.parent.adjacent($0, $1) }
@@ -62,7 +62,6 @@ struct ZoomReaderAdapter: UIViewRepresentable {
         let view = container.reader
         let pager = container.pager
         guard !pager.dismissalCommitted else { return }
-        pager.showsPreviewProgress = showsPreviewProgress
         let discardPreview = !active || context.coordinator.parent.previewRevision != previewRevision
         let directionChanged = context.coordinator.parent.rightToLeft != rightToLeft
         context.coordinator.parent = self

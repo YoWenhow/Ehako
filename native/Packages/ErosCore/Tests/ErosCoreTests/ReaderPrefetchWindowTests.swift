@@ -2,9 +2,9 @@ import Testing
 import ErosCore
 
 struct ReaderPrefetchWindowTests {
-    @Test(arguments: zip(0...5, [[], [8], [8, 9], [8, 9, 10], [8, 9, 10, 11], [8, 9, 10, 11, 12]]))
-    func takesExactlyTheConfiguredNumberOfImagePages(_ limit: Int, expected: [Int]) {
-        #expect(ReaderPrefetchWindow.pages(after: [7], pageCount: 20, limit: limit) == expected)
+    @Test(arguments: 0...10)
+    func takesExactlyTheConfiguredNumberOfImagePages(_ limit: Int) {
+        #expect(ReaderPrefetchWindow.pages(after: [7], pageCount: 20, limit: limit) == Array(8..<(8 + limit)))
     }
 
     @Test(arguments: [ReadingMode.leftToRight, .rightToLeft])
@@ -49,7 +49,7 @@ struct ReaderPrefetchWindowTests {
         #expect(ReaderPrefetchWindow.pages(after: [2, 10], pageCount: 10, limit: 2).isEmpty)
     }
 
-    @Test(arguments: [-1, 6, Int.min, Int.max]) func unsupportedLimitsStartNoWork(_ limit: Int) {
+    @Test(arguments: [-1, 11, Int.min, Int.max]) func unsupportedLimitsStartNoWork(_ limit: Int) {
         #expect(ReaderPrefetchWindow.pages(after: [7], pageCount: 20, limit: limit).isEmpty)
     }
 }

@@ -73,6 +73,7 @@ private actor HeldPrefetchIO: ImagePageResolver, HTTPTransport {
     }
 
     func holdsMedia(_ ordinal: Int) -> Bool { mediaWaiters[ordinal] != nil }
+    func releaseResolver(_ page: Int) { resolverWaiters.removeValue(forKey: page)?.resume() }
     func holdsResolver(_ page: Int) -> Bool { resolverWaiters[page] != nil }
     func releaseMedia(_ ordinal: Int) { mediaWaiters.removeValue(forKey: ordinal)?.resume() }
     func releaseAll() {
@@ -155,6 +156,25 @@ private func eventually(_ condition: @Sendable () async -> Bool) async -> Bool {
 
 @Suite(.timeLimit(.minutes(1)))
 struct ReaderPrefetchSchedulingTests {
+    @Test func speculativeBytesAreReusedAndNeverReturnedAfterCancellation() async throws {
+        let f = try PrefetchFixture(mediaHolds: [2])
+        defer { f.removeFiles() }
+        let first = try PageIndex(1)
+        let second = try PageIndex(2)
+        #expect(await f.document.cachedPage(at: first) == nil)
+        let result = await f.pipeline.prefetchData(document: f.document, index: first)
+        #expect(result.completed && result.data == HeldPrefetchIO.bytes(1, 1))
+        #expect(await f.document.cachedPage(at: first)?.index == first)
+        #expect(try await f.pipeline.load(document: f.document, index: first) == result.data)
+        let flight = Task { await f.pipeline.prefetchData(document: f.document, index: second) }
+        try await f.check { await f.io.holdsMedia(2) }
+        flight.cancel()
+        await f.io.releaseAll()
+        let stopped = await flight.value
+        #expect(!stopped.completed && stopped.data == nil)
+        #expect(await f.io.requested == [1, 2])
+    }
+
     @Test func existingVisibleDemandPreventsResolutionAndTransfer() async throws {
         let f = try PrefetchFixture(mediaHolds: [0])
         defer { f.removeFiles() }
@@ -201,6 +221,24 @@ struct ReaderPrefetchSchedulingTests {
         #expect(try await visible.value == HeldPrefetchIO.bytes(1, 1))
         await warming.value
         #expect(await f.io.requested == [1])
+        #expect(await f.io.cancelled.isEmpty)
+    }
+
+    @Test func aSpreadCanJoinBothWaysEvenWhenItsUncachedHalfArrivesFirst() async throws {
+        let f = try PrefetchFixture(mediaHolds: [1])
+        defer { f.removeFiles() }
+        let left = try PageIndex(1), right = try PageIndex(2)
+        let warming = Task { await f.prefetch() }
+        try await f.check { await f.io.holdsMedia(1) }
+        let other = try await f.pipeline.load(document: f.document, index: right, pairedWith: left)
+        #expect(other == HeldPrefetchIO.bytes(2, 2))
+        #expect(await f.pipeline.hasSpeculativeConsumer(document: f.document, index: left))
+        let displayed = Task { try await f.pipeline.load(document: f.document, index: left, pairedWith: right) }
+        try await f.check { !(await f.pipeline.hasSpeculativeConsumer(document: f.document, index: left)) }
+        await f.io.releaseAll()
+        await warming.value
+        #expect(try await displayed.value == HeldPrefetchIO.bytes(1, 1))
+        #expect(await f.io.requested == [1, 2])
         #expect(await f.io.cancelled.isEmpty)
     }
 
@@ -434,15 +472,15 @@ extension ReaderPrefetchSchedulingTests {
 struct ReaderPrefetchSessionTests {
     private func report(_ pages: [Int], ready: Bool = true, for presentation: ReaderPrefetchPresentation,
                         session: ReaderPrefetchSession, fixture: PrefetchFixture) {
-        session.report(ReaderPrefetchViewport(pages: pages, ready: ready), pageCount: fixture.repository.count, for: presentation) { index in
+        session.report(ReaderPrefetchViewport(pages: pages, ready: ready), pageCount: fixture.repository.count, for: presentation, online: false) { index, _ in
             await fixture.pipeline.prefetch(document: fixture.document, index: index)
         }
     }
 
     @Test(arguments: [ReaderPrefetchPresentation.Layout.single, .spread, .continuous])
-    func defaultWindowStartsAfterTheWholeReadyViewport(layout: ReaderPrefetchPresentation.Layout) async throws {
+    func serialWindowStartsAfterTheWholeReadyViewport(layout: ReaderPrefetchPresentation.Layout) async throws {
         let f = try PrefetchFixture()
-        let session = ReaderPrefetchSession()
+        let session = ReaderPrefetchSession(limit: 2)
         defer { session.close(); f.removeFiles() }
         let presentation = ReaderPrefetchPresentation(source: UUID(), layout: layout)
         let viewport: [Int]
@@ -462,9 +500,206 @@ struct ReaderPrefetchSessionTests {
         #expect(await f.io.requested == expected)
     }
 
+    @Test func coldReaderOverlapsNextPageOnlyAfterTheForegroundAddressIsReady() async throws {
+        let f = try PrefetchFixture(mediaHolds: [0, 1, 2], resolverHolds: [0])
+        let session = ReaderPrefetchSession()
+        defer { session.close(); f.removeFiles() }
+        let presentation = ReaderPrefetchPresentation(source: UUID(), layout: .single)
+        let first = try PageIndex(0)
+        session.present(presentation)
+        session.setActive(true)
+        func update(_ ready: Bool) {
+            session.report(.init(pages: [0], ready: ready), pageCount: f.repository.count, for: presentation, online: true) { index, _ in
+                await f.pipeline.prefetch(document: f.document, index: index)
+            }
+        }
+        update(false)
+        let visible = Task {
+            try await f.pipeline.load(document: f.document, index: first, onMediaStart: {
+                session.advanceImage(first, to: .transferring, for: presentation)
+            })
+        }
+        try await f.check { await f.io.holdsResolver(0) }
+        #expect(!session.isPrefetching)
+        #expect(await f.io.resolved == [0])
+        await f.io.releaseResolver(0)
+        try await f.check { await f.io.holdsMedia(2) }
+        #expect(await f.io.requested == [0, 1])
+        await f.io.releaseMedia(1)
+        _ = try await visible.value
+        session.advanceImage(first, to: .decoding, for: presentation)
+        try await f.check { await f.io.holdsMedia(3) }
+        #expect(await f.io.requested == [0, 1, 2])
+        update(true)
+        await f.io.releaseAll()
+        try await f.check { !(await session.isPrefetching) }
+        #expect(await f.io.requested.sorted() == Array(0...5))
+        #expect(await f.io.peakMedia == 2)
+    }
+
+    @Test(arguments: [false, true])
+    func joiningOneOfTwoPrefetchesPreservesItsSiblingUnlessThePoolIsCleared(clear: Bool) async throws {
+        let f = try PrefetchFixture(mediaHolds: [1, 2])
+        defer { f.removeFiles() }
+        let one = try PageIndex(1), two = try PageIndex(2)
+        let first = Task { await f.pipeline.prefetch(document: f.document, index: one) }
+        try await f.check { await f.io.holdsMedia(1) }
+        let second = Task { await f.pipeline.prefetch(document: f.document, index: two) }
+        try await f.check { await f.io.holdsMedia(2) }
+        #expect(!(await f.pipeline.prefetch(document: f.document, index: try PageIndex(3))))
+        if clear {
+            try await f.pipeline.clearCache(scope: f.scope)
+            try await f.check { await f.io.cancelled == [1, 2] }
+            await f.io.releaseAll()
+            #expect(!(await first.value))
+            #expect(!(await second.value))
+            #expect(f.cached(1) == nil && f.cached(2) == nil)
+        } else {
+            let visible = Task { try await f.pipeline.load(document: f.document, index: one) }
+            try await f.check { !(await f.pipeline.hasSpeculativeConsumer(document: f.document, index: one)) }
+            #expect(await f.pipeline.hasSpeculativeConsumer(document: f.document, index: two))
+            await f.io.releaseAll()
+            #expect(try await visible.value == HeldPrefetchIO.bytes(1, 1))
+            #expect(!(await first.value))
+            #expect(await second.value)
+            #expect(await f.io.cancelled.isEmpty)
+        }
+        #expect(await f.io.requested == [1, 2])
+    }
+
+    @Test func aVisibleDiskHitDoesNotInterruptEitherUpcomingPage() async throws {
+        let f = try PrefetchFixture(mediaHolds: [4, 5])
+        defer { f.removeFiles() }
+        let cached = try PageIndex(2), four = try PageIndex(4), five = try PageIndex(5)
+        #expect(await f.pipeline.prefetch(document: f.document, index: cached))
+        let first = Task { await f.pipeline.prefetch(document: f.document, index: four) }
+        try await f.check { await f.io.holdsMedia(2) }
+        let second = Task { await f.pipeline.prefetch(document: f.document, index: five) }
+        try await f.check { await f.io.holdsMedia(3) }
+
+        let bytes = try await f.pipeline.load(document: f.document, index: cached)
+        await f.io.releaseAll()
+        #expect(bytes == HeldPrefetchIO.bytes(2, 1))
+        #expect(await first.value)
+        #expect(await second.value)
+        #expect(await f.io.requested == [2, 4, 5])
+        #expect(await f.io.cancelled.isEmpty)
+    }
+
+    @Test func approachingFileIsPreparedFromCacheWithoutFetchingAgainEvenAfterEviction() async throws {
+        let f = try PrefetchFixture()
+        let session = ReaderPrefetchSession()
+        defer { session.close(); f.removeFiles() }
+        let presentation = ReaderPrefetchPresentation(source: UUID(), layout: .single)
+        session.present(presentation)
+        session.setActive(true)
+        var promoted: [Int: Data] = [:]
+        var misses: [Int] = []
+        func move(_ current: Int) {
+            session.report(.init(pages: [current], ready: true), pageCount: f.repository.count,
+                           for: presentation, online: true) { index, work in
+                if work == .cachedImage {
+                    if let data = try? await f.pipeline.cachedPrefetchData(document: f.document, index: index) {
+                        promoted[index.value] = data
+                    } else {
+                        misses.append(index.value)
+                    }
+                    return true
+                }
+                return await f.pipeline.prefetch(document: f.document, index: index)
+            }
+        }
+        move(0)
+        try await f.check { !(await session.isPrefetching) }
+        #expect(promoted.isEmpty)
+        try await f.pipeline.discardCached(document: f.document, index: PageIndex(4))
+        move(1)
+        try await f.check { !(await session.isPrefetching) }
+        #expect(promoted[3] == f.cached(3))
+        #expect(promoted.count == 1)
+        move(2)
+        try await f.check { !(await session.isPrefetching) }
+        #expect(misses == [4])
+        #expect(await f.io.requested.sorted() == Array(1...7))
+    }
+
+    @Test func aVisibleHandoffFillsTheFreeSlotWithoutStartingDistantPages() async throws {
+        let f = try PrefetchFixture(mediaHolds: [1, 2])
+        let session = ReaderPrefetchSession(limit: 1)
+        defer { session.close(); f.removeFiles() }
+        let presentation = ReaderPrefetchPresentation(source: UUID(), layout: .single)
+        session.present(presentation)
+        session.setActive(true)
+        func move(_ page: Int, ready: Bool) {
+            session.report(.init(pages: [page], ready: ready), pageCount: f.repository.count,
+                           for: presentation, online: true) { index, _ in
+                await f.pipeline.prefetch(document: f.document, index: index)
+            }
+        }
+        move(0, ready: true)
+        try await f.check { await f.io.holdsMedia(1) }
+        let one = try PageIndex(1)
+        let visible = Task { try await f.pipeline.load(document: f.document, index: one) }
+        try await f.check { !(await f.pipeline.hasSpeculativeConsumer(document: f.document, index: one)) }
+        move(1, ready: false)
+        session.setLimit(5)
+        try await f.check { await f.io.holdsMedia(2) }
+        #expect(await f.io.requested == [1, 2])
+        await f.io.releaseMedia(1)
+        #expect(try await visible.value == HeldPrefetchIO.bytes(1, 1))
+        move(1, ready: true)
+        try await f.check { f.cached(3) != nil }
+        #expect(await f.io.requested == [1, 2, 3])
+        await f.io.releaseAll()
+        try await f.check { !(await session.isPrefetching) }
+        #expect(await f.io.requested.sorted() == Array(1...6))
+        #expect(await f.io.peakMedia == 2)
+    }
+
+    @Test(arguments: [0, 1])
+    func shrinkingOnlineWindowWithdrawsOnlyOutOfRangeRequests(limit: Int) async throws {
+        let f = try PrefetchFixture(mediaHolds: [1, 2])
+        let session = ReaderPrefetchSession(limit: 10)
+        defer { session.close(); f.removeFiles() }
+        let presentation = ReaderPrefetchPresentation(source: UUID(), layout: .single)
+        session.present(presentation)
+        session.setActive(true)
+        session.report(.init(pages: [0], ready: true), pageCount: f.repository.count,
+                       for: presentation, online: true) { index, _ in
+            await f.pipeline.prefetch(document: f.document, index: index)
+        }
+        try await f.check { await f.io.holdsMedia(2) }
+        let requests = await f.io.requested
+        #expect(requests.sorted() == [1, 2])
+        session.setLimit(limit)
+        let withdrawn = Set(requests.indices.filter { requests[$0] > limit }.map { $0 + 1 })
+        try await f.check { await f.io.cancelled == withdrawn }
+        await f.io.releaseAll()
+        try await f.check { !(await session.isPrefetching) }
+        #expect(await f.io.requested == requests)
+        #expect((f.cached(1) != nil) == (limit == 1))
+        #expect(f.cached(2) == nil)
+    }
+
+    @Test func offDuringColdStartDoesNotUseEitherSlot() throws {
+        let session = ReaderPrefetchSession(limit: 0)
+        defer { session.close() }
+        let presentation = ReaderPrefetchPresentation(source: UUID(), layout: .single)
+        session.present(presentation)
+        session.setActive(true)
+        for ready in [false, true] {
+            session.report(.init(pages: [0], ready: ready), pageCount: 20, for: presentation, online: true) { _, _ in
+                Issue.record("A disabled window started a request")
+                return false
+            }
+            session.advanceImage(try PageIndex(0), to: .transferring, for: presentation)
+            #expect(!session.isPrefetching)
+        }
+    }
+
     @Test func settingZeroCancelsAndReenablingUsesTheSameViewport() async throws {
         let f = try PrefetchFixture(mediaHolds: [3])
-        let session = ReaderPrefetchSession()
+        let session = ReaderPrefetchSession(limit: 2)
         defer { session.close(); f.removeFiles() }
         let presentation = ReaderPrefetchPresentation(source: UUID(), layout: .single)
         session.present(presentation)
@@ -481,6 +716,24 @@ struct ReaderPrefetchSessionTests {
         session.setLimit(2)
         try await f.check { !(await session.isPrefetching) }
         #expect(await f.io.requested == [3, 3, 4])
+    }
+
+    @Test func cachedTurnDoesNotCancelFollowingPageDuringValidation() async throws {
+        let f = try PrefetchFixture(mediaHolds: [2])
+        let session = ReaderPrefetchSession(limit: 2)
+        defer { session.close(); f.removeFiles() }
+        let presentation = ReaderPrefetchPresentation(source: UUID(), layout: .single)
+        session.present(presentation)
+        session.setActive(true)
+        report([0], for: presentation, session: session, fixture: f)
+        try await f.check { await f.io.holdsMedia(2) }
+        report([1], ready: false, for: presentation, session: session, fixture: f)
+        await f.io.releaseAll()
+        try await f.check { !(await session.isPrefetching) }
+        #expect(await f.io.requested == [1, 2])
+        report([1], for: presentation, session: session, fixture: f)
+        try await f.check { !(await session.isPrefetching) }
+        #expect(await f.io.requested == [1, 2, 3])
     }
 
     @Test func shrinkingWindowKeepsTheInRangeTicketAndOmitsRemovedPages() async throws {
@@ -503,7 +756,7 @@ struct ReaderPrefetchSessionTests {
 
     @Test func aPrefetchedPageBecomingVisibleCanKeepItsTicket() async throws {
         let f = try PrefetchFixture(mediaHolds: [1])
-        let session = ReaderPrefetchSession()
+        let session = ReaderPrefetchSession(limit: 2)
         defer { session.close(); f.removeFiles() }
         let presentation = ReaderPrefetchPresentation(source: UUID(), layout: .single)
         session.present(presentation)
@@ -527,7 +780,7 @@ struct ReaderPrefetchSessionTests {
     @Test(arguments: [false, true])
     func displayCanJoinItsPreparationAndRetryCanCancelIt(retry: Bool) async throws {
         let f = try PrefetchFixture(mediaHolds: [1])
-        let session = ReaderPrefetchSession()
+        let session = ReaderPrefetchSession(limit: 2)
         defer { session.close(); f.removeFiles() }
         let presentation = ReaderPrefetchPresentation(source: UUID(), layout: .single)
         let page = try PageIndex(1)
@@ -558,7 +811,7 @@ struct ReaderPrefetchSessionTests {
     @Test(arguments: Interruption.allCases)
     func interruptionReleasesTheSubscriptionAndFencesLateResults(_ interruption: Interruption) async throws {
         let f = try PrefetchFixture(mediaHolds: [1])
-        let session = ReaderPrefetchSession()
+        let session = ReaderPrefetchSession(limit: 2)
         defer { session.close(); f.removeFiles() }
         let presentation = ReaderPrefetchPresentation(source: UUID(), layout: .continuous)
         session.present(presentation)
@@ -598,7 +851,7 @@ struct ReaderPrefetchSessionTests {
 
     @Test func obsoletePresentationCannotRestartOrReplaceTheLatestWindow() async throws {
         let f = try PrefetchFixture(mediaHolds: [1])
-        let session = ReaderPrefetchSession()
+        let session = ReaderPrefetchSession(limit: 2)
         defer { session.close(); f.removeFiles() }
         let old = ReaderPrefetchPresentation(source: UUID(), layout: .single)
         let current = ReaderPrefetchPresentation(source: UUID(), layout: .continuous)

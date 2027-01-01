@@ -1117,7 +1117,8 @@ struct OnlineFeedView: View {
         let mainScroll = pageScroll
         let batch = feed.pageEntrance
         let visibleInBatch = batch.map { Set($0.items).subtracting(hidden) }
-        return List {
+        let mosaicLayout = presentation != .list
+        return GalleryRows(paginatedMosaic: mosaicLayout) {
             if let error = feed.initialError, feed.items.isEmpty {
                 initialErrorRow(error)
                     .background { if let mainScroll { NativeScrollAnchor(scroll: mainScroll, isSearchStart: first == .initialError) } }
@@ -1136,7 +1137,11 @@ struct OnlineFeedView: View {
                 GalleryDownloadStatusUnavailable(retry: galleryDownloads.retry)
             }
             if let resultLabel {
-                Text(resultLabel).font(.caption).foregroundStyle(.secondary).listRowBackground(Color.clear)
+                Text(resultLabel).font(.caption).foregroundStyle(.secondary)
+                    .padding(.horizontal, mosaicLayout ? 8 : 0)
+                    .frame(minHeight: mosaicLayout ? 44 : nil)
+                    .padding(.bottom, mosaicLayout ? 8 : 0)
+                    .listRowBackground(Color.clear)
                     .listRowSeparator(.hidden, edges: .all)
                     .background { if let mainScroll { NativeScrollAnchor(scroll: mainScroll, isSearchStart: first == .summary) } }
                     .id(SearchRow.summary)
@@ -1171,7 +1176,7 @@ struct OnlineFeedView: View {
             if feed.hasLoaded && !feed.needsJapaneseTitles {
                 paginationFooter(paginationRow(lastPageHidden: lastPageHidden)).id("feed-pagination-footer")
                     .background { if let mainScroll { NativeScrollAnchor(scroll: mainScroll) } }
-                    .listRowSeparator(.hidden).listRowBackground(Color.clear)
+                    .galleryPaginationFooter(in: presentation)
             }
         }
         .listStyle(.plain)
@@ -1181,11 +1186,16 @@ struct OnlineFeedView: View {
             defer { pullRefreshing = false }
             await refresh()
         }
+        .onScrollGeometryChange(for: Int.self) { Int($0.contentOffset.y / 44) } action: { _, _ in
+            galleryViewport.scheduleCovers()
+        }
         .onScrollGeometryChange(for: Bool.self) { geometry in
             geometry.isNearGalleryListEnd
         } action: { _, value in nearEnd = value; if value { autoLoadNext() } }
         .onScrollPhaseChange { _, phase, context in
-            if phase == .tracking || phase == .interacting {
+            if phase == .idle { galleryViewport.scheduleCovers() }
+            // A quick flick can first be observed during deceleration.
+            if phase == .tracking || phase == .interacting || (phase == .decelerating && !userScrolled) {
                 galleryViewport.discardRestore()
                 nearEnd = context.geometry.isNearGalleryListEnd
                 userScrolled = true; onResultDrag?(); autoLoadNext()
@@ -1327,17 +1337,15 @@ struct OnlineFeedView: View {
             label.modifier(GalleryListRowStyle(showsSeparator: showsSeparator))
         }.buttonStyle(.plain).galleryDownloadAccessibility(status)
             .pageEntrance(entrance, player: pageEntrancePlayer)
-            .background {
-                GalleryFeedScrollAnchor(viewport: galleryViewport, key: summary.reference.key, presentation: .list)
-            }
+            .modifier(GalleryFeedScrollAnchor(viewport: galleryViewport, key: summary.reference.key, presentation: .list))
     }
 
     private func mosaic(_ items: [GallerySummary], scope: SessionScope, rowStatuses: [GalleryID: GalleryDownloadStatus],
                         style: GalleryMosaicStyle, columns: Int) -> some View {
         let visible = Set(items.map(\.reference.key))
         let batch = feed.pageEntrance
-        return GalleryMosaicLayout(style: style, columns: columns) {
-            ForEach(items, id: \.reference.key) { summary in
+        return GalleryMosaicLayout(style: style, columns: columns, items: items, scope: scope, viewport: galleryViewport) { range in
+            ForEach(items[range], id: \.reference.key) { summary in
                 let source = DetailTransitionSource(item: .gallery(summary.reference.key), namespace: detailNamespace)
                 GalleryMosaicTile(summary: summary, scope: scope, previews: previews, style: style, source: source,
                     downloadStatus: rowStatuses[summary.reference.key.galleryID], openDetail: {
@@ -1346,10 +1354,8 @@ struct OnlineFeedView: View {
                         openGalleryFromFeed(resolved, scope: scope, source: source)
                     }) { }
                     .pageEntrance(batch?.cue(for: summary.reference.key, visible: visible), player: pageEntrancePlayer)
-                    .background {
-                        GalleryFeedScrollAnchor(viewport: galleryViewport, key: summary.reference.key,
-                            presentation: .mosaic(style, columns: columns))
-                    }
+                    .modifier(GalleryFeedScrollAnchor(viewport: galleryViewport, key: summary.reference.key,
+                        presentation: .mosaic(style, columns: columns)))
             }
         }
         .frame(maxWidth: .infinity)

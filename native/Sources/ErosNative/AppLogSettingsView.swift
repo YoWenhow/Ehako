@@ -12,9 +12,11 @@ struct AppLogSettingsView: View {
     @State private var preview: URL?
     @State private var updating = false
     @State private var loadError: String?
+    @State private var diagnosticPanel = DiagnosticPanel()
 
     var body: some View {
         Form {
+            DiagnosticSection(panel:$diagnosticPanel)
             Section {
                 if let settings {
                     Picker("日志等级", selection: Binding(get: { settings.minimumLevel }, set: updateLevel)) {
@@ -73,6 +75,7 @@ struct AppLogSettingsView: View {
         }
         .refreshable { await reload() }
         .quickLookPreview($preview)
+        .modifier(DiagnosticPresentation(panel:$diagnosticPanel))
         .nativeTabPage()
     }
 

@@ -47,6 +47,6 @@ extension GallerySummary {
         try GallerySummary(reference: reference, title: title, coverURL: coverURL,
             category: category, uploader: uploader, pageCount: pageCount, rating: rating,
             listTags: listTags, postedAt: postedAt, sourceTitles: titles, webtoonTagged: webtoonTagged,
-            completeRuleTags: completeRuleTags)
+            completeRuleTags: completeRuleTags, coverSize: coverSize)
     }
 }

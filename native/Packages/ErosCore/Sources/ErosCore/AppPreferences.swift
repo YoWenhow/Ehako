@@ -7,7 +7,7 @@ public enum GalleryListLayout: String, Codable, CaseIterable, Sendable {
 
 public struct AppPreferences: Codable, Equatable, Sendable {
     public static let cacheCapacityOptions = [0, 64, 128, 256, 512]
-    public static let readerPrefetchPageRange = 0...5
+    public static let readerPrefetchPageRange = 0...10
     public static let downloadGalleryRange = 1...3
     public static let downloadPageRange = 1...5
     public static let archiveDownloadThreadRange = 1...10
@@ -38,7 +38,7 @@ public struct AppPreferences: Codable, Equatable, Sendable {
     public var clearsClipboardAfterOpening = false
     public var quickWebsiteFavorite = false
     public var readerLayout = ReaderLayoutPreferences()
-    public private(set) var readerPrefetchPages = 2
+    public private(set) var readerPrefetchPages = 5
     public init() {}
     private enum CodingKeys: String, CodingKey {
         case theme, appAccent, rightToLeft, vertical, cacheMiB, pageCacheMiB, downloadConcurrency, readerLayout, tagTranslationDisplay

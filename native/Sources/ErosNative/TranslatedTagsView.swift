@@ -28,9 +28,8 @@ struct TranslatedTagGroupView:View {
             DetailTagNamespaceLayout(maximumWidth: namespaceWidth) {
                 Text(verbatim: namespace.text)
                     .font(.system(size:tagFontSize)).fixedSize(horizontal:false,vertical:true)
-                    .padding(.horizontal,6).padding(.vertical,8)
+                    .padding(.horizontal,6).padding(.vertical,4)
                     .background(TagNamespaceColor.color(group.namespace),in:RoundedRectangle(cornerRadius:8))
-                    .frame(minHeight: 44)
                     .accessibilityLabel(Text(verbatim: namespace.accessibilityLabel))
             }
             TagWrappingLayout {
@@ -65,11 +64,9 @@ struct TranslatedTagGroupView:View {
             }
         }
         Text(verbatim:label).font(.system(size:tagFontSize)).fixedSize(horizontal:false,vertical:true)
-            .padding(.horizontal,6).padding(.vertical,8)
-            .frame(minWidth: 44)
+            .padding(.horizontal,6).padding(.vertical,4)
             .background(TagNamespaceColor.tagBackground, in: TagNamespaceColor.tagShape)
-            .frame(minHeight: 44)
-            .contentShape(Rectangle())
+            .contentShape(TagNamespaceColor.tagShape)
             .gesture(LongPressGesture(minimumDuration:0.45).exclusively(before:TapGesture()).onEnded { value in
                 switch value {
                 case .first: showInfo()

@@ -262,6 +262,11 @@ public actor LiveGalleryRepository: GalleryRepository {
     }
 
     public func readDetail(request: GalleryRequest, policy: PageReadPolicy) async throws -> GalleryDetailRead {
+        try await readDetailPage(request: request, policy: policy, previewID: nil).0
+    }
+
+    func readDetailPage(request: GalleryRequest, policy: PageReadPolicy, previewID: UUID?) async throws
+        -> (GalleryDetailRead, RoutedGalleryDetail.FirstPage?) {
         let state = try await sessions.checkPageRead(request.scope, policy: policy)
         let http = try builder.detail(request)
         let cache = policy == .uncached ? nil : pageCache
@@ -270,10 +275,15 @@ public actor LiveGalleryRepository: GalleryRepository {
         if policy == .preferCache, !state.pageCacheAuthority.isOfflineOnly || !state.permitsNetwork,
            let cached = try await cachedPage(CachedGalleryDetail.self, key: key, state: state, offline: !state.permitsNetwork),
            let value = try? cached.read(request.reference) {
-            return value
+            return (value, nil)
         }
         guard state.permitsNetwork else { throw AppError.transport(code: URLError.notConnectedToInternet.rawValue) }
         let ticket: PageCache.Ticket? = if let key { await cache?.begin(key) } else { nil }
+        // Reserve both generations before the GET. A later refresh or clear wins
+        // even if the original request has not finished parsing its preview grid.
+        let previewKey = PageCache.Key(state: state, reference: request.reference, kind: "thumbnails",
+            requestURL: http.url, allowsOfflineAuthority: true)
+        let previewTicket: PageCache.Ticket? = if previewID != nil, let previewKey { await cache?.begin(previewKey) } else { nil }
         let capturedAt = DownloadLibraryTimestamp(Int64(Date().timeIntervalSince1970 * 1000))
         do {
             try await sessions.checkNetwork(request.scope)
@@ -295,8 +305,23 @@ public actor LiveGalleryRepository: GalleryRepository {
                 } else { await cache?.discard(ticket.key, ticket: ticket) }
             }
             try await sessions.checkNetwork(request.scope)
-            return read
+            guard let previewID else { return (read, nil) }
+            let first: RoutedGalleryDetail.FirstPage
+            do {
+                let pages = try ReaderPagesRequest(reference: request.reference,
+                    context: RequestContext(scope: request.scope, queryID: previewID), cursor: nil)
+                let parsed = try await parseThumbnails(response, detail: result, request: pages, state: state,
+                    base: http.url, http: http, ticket: previewTicket)
+                first = .success(parsed)
+            } catch {
+                if let previewTicket { _ = await cache?.finish(previewTicket) }
+                try Task.checkCancellation()
+                try await sessions.checkNetwork(request.scope)
+                first = .failure(error as? AppError ?? .parseMismatch)
+            }
+            return (read, first)
         } catch {
+            if let previewTicket { _ = await cache?.finish(previewTicket) }
             if let ticket {
                 switch error {
                 case AppError.authenticationRequired, AppError.accessDenied, AppError.notFound,
@@ -310,7 +335,7 @@ public actor LiveGalleryRepository: GalleryRepository {
             if policy == .preferCache, (error as? AppError)?.isConnectionUnavailable == true,
                let cached = try await cachedPage(CachedGalleryDetail.self, key: key, state: state, offline: true),
                let value = try? cached.read(request.reference) {
-                return value
+                return (value, nil)
             }
             throw error
         }
@@ -403,31 +428,8 @@ public actor LiveGalleryRepository: GalleryRepository {
             let response = try await catalogueHTML(http, phase: "thumbnailResponse")
             try await sessions.checkNetwork(request.context.scope)
             let detail = try await parseDetail(response, reference: request.reference, phase: "thumbnailDetail")
-            let parsed: PagedResult<GalleryThumbnail>
-            var issue = ReaderParseIssue("thumbnailMarkup")
-            do {
-                parsed = try ThumbnailPageParser(policy: builder.policy.parsing).parse(response, reference: request.reference,
-                    context: request.context, totalPages: detail.summary.pageCount) { issue = $0 }
-            } catch AppError.parseMismatch {
-                await logReaderParseFailure(request: http.id, phase: "thumbnail", issue: issue)
-                throw AppError.parseMismatch
-            }
-            let current = try await sessions.checkNetwork(request.context.scope)
-            if let ticket {
-                if !current.hasSamePageCacheAccess(as: state) {
-                    _ = await cache?.finish(ticket)
-                } else if let retention = PageCache.detailRetention(for: response, request: http),
-                          detail.availability == .available || detail.availability == .unknown,
-                          let cached = CachedThumbnailBatch(parsed, pageCount: detail.summary.pageCount, base: base,
-                                                            policy: builder.policy.parsing) {
-                    if state.pageCacheAuthority.isOfflineOnly {
-                        _ = await cache?.finish(ticket)
-                    } else {
-                        await cache?.save(cached, ticket: ticket, retention: retention)
-                    }
-                } else { await cache?.discard(ticket.key, ticket: ticket) }
-            }
-            try await sessions.checkNetwork(request.context.scope)
+            let parsed = try await parseThumbnails(response, detail: detail, request: request, state: state,
+                base: base, http: http, ticket: ticket)
             return (parsed, detail.summary.pageCount)
         } catch {
             if let ticket {
@@ -446,6 +448,38 @@ public actor LiveGalleryRepository: GalleryRepository {
             }
             throw error
         }
+    }
+
+    private func parseThumbnails(_ response: HTTPResponse, detail: GalleryDetail, request: ReaderPagesRequest,
+                                 state: SessionState, base: URL, http: HTTPRequest,
+                                 ticket: PageCache.Ticket?) async throws -> PagedResult<GalleryThumbnail> {
+        let cache = pageCache
+        let parsed: PagedResult<GalleryThumbnail>
+        var issue = ReaderParseIssue("thumbnailMarkup")
+        do {
+            parsed = try ThumbnailPageParser(policy: builder.policy.parsing).parse(response, reference: request.reference,
+                context: request.context, totalPages: detail.summary.pageCount) { issue = $0 }
+        } catch AppError.parseMismatch {
+            await logReaderParseFailure(request: http.id, phase: "thumbnail", issue: issue)
+            throw AppError.parseMismatch
+        }
+        let current = try await sessions.checkNetwork(request.context.scope)
+        if let ticket {
+            if !current.hasSamePageCacheAccess(as: state) {
+                _ = await cache?.finish(ticket)
+            } else if let retention = PageCache.detailRetention(for: response, request: http),
+                      detail.availability == .available || detail.availability == .unknown,
+                      let cached = CachedThumbnailBatch(parsed, pageCount: detail.summary.pageCount, base: base,
+                                                        policy: builder.policy.parsing) {
+                if state.pageCacheAuthority.isOfflineOnly {
+                    _ = await cache?.finish(ticket)
+                } else {
+                    await cache?.save(cached, ticket: ticket, retention: retention)
+                }
+            } else { await cache?.discard(ticket.key, ticket: ticket) }
+        }
+        try await sessions.checkNetwork(request.context.scope)
+        return parsed
     }
 
     private func cachedPage<Value: Codable & Sendable>(_ type: Value.Type, key: PageCache.Key?,

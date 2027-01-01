@@ -1,4 +1,18 @@
 import Foundation
+import Synchronization
+
+public enum OperationObservation {
+    public enum Signal: Sendable {
+        case terminal(StaticString, StaticString, AppOperationOutcome)
+        case request(write: Bool)
+        case cacheFailure, cacheRefetch, draftConflict, refreshFailure
+        case firstPageRead(repeated: Bool)
+    }
+    public typealias Observer = @Sendable (Signal) -> Void
+    private static let observer = Mutex<Observer?>(nil)
+    public static func install(_ sink: Observer?) { observer.withLock { $0 = sink } }
+    public static func emit(_ value: Signal) { observer.withLock { $0 }?(value) }
+}
 
 /// A stable diagnostic code formed from application literals or bounded protocol numbers.
 public struct AppDiagnosticCode: Sendable, Equatable {
@@ -132,11 +146,13 @@ public enum AppOperationOutcome: Sendable {
 extension AppLog {
     public nonisolated func scheduleOperation(area: StaticString, phase: StaticString, outcome: AppOperationOutcome,
                                               request: UUID? = nil, pageIndex: PageIndex? = nil) {
+        OperationObservation.emit(.terminal(area, phase, outcome))
         Task { await logOperation(area: area, phase: phase, outcome: outcome, request: request, pageIndex: pageIndex) }
     }
 
     public func recordOperation(area: StaticString, phase: StaticString, outcome: AppOperationOutcome,
                                 request: UUID? = nil, pageIndex: PageIndex? = nil) {
+        OperationObservation.emit(.terminal(area, phase, outcome))
         logOperation(area: area, phase: phase, outcome: outcome, request: request, pageIndex: pageIndex)
     }
 

@@ -89,6 +89,34 @@ struct NativeReturnObserver: UIViewControllerRepresentable {
             if from === page.owner && !transition.initiallyInteractive { decide(transition) }
             let source = page.owner
             let stack = page.navigation
+            let began = ProcessInfo.processInfo.systemUptime
+            let leavingFolder = route.tracePage == .downloads
+            let origin = departingSearch
+            let goingBack = from === page.owner
+            transition.animate(alongsideTransition:nil) { [weak navigation, weak stack, weak other, weak origin] context in
+                guard let navigation, leavingFolder, navigation.selectedTab == currentTab else { return }
+                if context.isCancelled == goingBack {
+                    if goingBack { TraceInbox.shared.event(.downloads,.returnCancelled,.navigation) }
+                    return
+                }
+                Task { @MainActor [weak navigation, weak stack, weak other, weak origin] in
+                    try? await Task.sleep(for:.milliseconds(250))
+                    guard let navigation, navigation.selectedTab == currentTab, navigation.paths[currentTab].isEmpty,
+                          navigation.reader == nil, let other, stack?.topViewController === other,
+                          other.viewIfLoaded?.window != nil, other.navigationItem.searchController == nil,
+                          UIApplication.shared.applicationState == .active else { return }
+                    TraceInbox.shared.event(.folders,.returnCommitted,.navigation,
+                        duration:max(0,ProcessInfo.processInfo.systemUptime-began-0.25))
+                    // UIKit can briefly refocus a field while dismissing its search.
+                    guard let origin, !origin.isBeingDismissed else { return }
+                    if let overlay = other.presentedViewController, overlay !== origin { return }
+                    let field = origin.searchBar.searchTextField
+                    if field.markedTextRange == nil,
+                       field.isFirstResponder || (origin.isActive && origin.searchBar.window != nil) {
+                        TraceInbox.shared.event(.folders,.searchStillActive)
+                    }
+                }
+            }
             transition.animate(alongsideTransition: nil) { [weak owner = page.owner] context in
                 decide(context)
                 // The native binding may already have accepted the path change. Finish the

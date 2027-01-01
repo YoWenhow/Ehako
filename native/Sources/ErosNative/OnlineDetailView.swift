@@ -115,6 +115,13 @@ struct OnlineDetailView: View {
     @State private var websiteFavoriteSheet: WebsiteFavoriteSheet?
     @State private var selectedInformation: GalleryInformation?
     private var archiveDownloadStatus: ArchiveDownloadStatus { local.archives }
+    @State private var readingRecheck = VisibleRecheck<GalleryDetailLocalState.Progress>()
+    @State private var localRecheck = VisibleRecheck<Bool>()
+    @State private var siteRecheck = VisibleRecheck<Bool>()
+    private var watchesButtons: Bool {
+        detailIsVisible && phase == .active && model.detail != nil &&
+            !PrivacyController.shared.locked && !PrivacyController.shared.busy && !PrivacyController.shared.profileTransitioning
+    }
     @State private var progressRetry = UUID()
     @State private var downloadsRetry = UUID()
     @Environment(\.scenePhase) private var phase
@@ -146,10 +153,10 @@ struct OnlineDetailView: View {
     @State private var previewEntrancePlayer = PageEntrancePlayer()
 
     private enum DetailEntrancePart: Hashable, Sendable {
-        case uploader, subtitle, dateCategory, reading, information, actions, tag(Int), accessNote, previews, footer
+        case uploader, subtitle, reading, information, actions, tag(Int), accessNote, previews, footer
     }
     @ScaledMetric(relativeTo: .footnote) private var footerMessageHeight: CGFloat = 36
-    @ScaledMetric(relativeTo: .caption) private var tagFontSize = DetailTagMetrics.fontSize
+    @ScaledMetric(relativeTo: .subheadline) private var categoryFontSize: CGFloat = 15
     @State private var interactionSheet: GalleryInteractionSheet.Destination?
     @State private var local: GalleryDetailLocalState
     init(services: AppContainer, previews: PreviewImageLoader, route: GalleryDetailRoute,
@@ -323,7 +330,7 @@ struct OnlineDetailView: View {
         }
         .onChange(of: canPresentSummary, initial: true) { _, ready in
             guard ready, !hasPresentedSummary else { return }
-            firstSummaryEntrance = PageEntranceBatch([.uploader, .subtitle, .dateCategory])
+            firstSummaryEntrance = PageEntranceBatch([.subtitle, .uploader])
             hasPresentedSummary = true
         }
         .onChange(of: canPresentContent, initial: true) { _, ready in
@@ -337,6 +344,31 @@ struct OnlineDetailView: View {
         .task(id: activeRatingContext) {
             guard let context = activeRatingContext else { return }
             await loadActiveRating(context)
+        }
+        .onChange(of: watchesButtons) { _, active in
+            if !active {
+                readingRecheck = .init()
+                localRecheck = .init()
+                siteRecheck = .init()
+            }
+        }
+        .onChange(of: local.progress) { old, new in
+            let visible = watchesButtons && old != .failed && new != .failed
+            if let action = readingRecheck.change(from:old == .loading ? nil : old,
+                                                   to:new == .loading ? nil : new,visible:visible) {
+                TraceInbox.shared.event(.detail,action,.read)
+            }
+        }
+        .onChange(of: local.favorite) { old, new in
+            if let action = localRecheck.change(from:old,to:new,visible:watchesButtons && !local.favoriteFailed) {
+                TraceInbox.shared.event(.detail,action,.favorite)
+            }
+        }
+        .onChange(of: websiteFavoritesAvailable ? websiteFavorites?.form?.isFavorite : nil) { old, new in
+            if let action = siteRecheck.change(from:old,to:new,
+                    visible:watchesButtons && websiteFavoriteTask == nil && websiteFavoriteSheet == nil) {
+                TraceInbox.shared.event(.detail,action,.load)
+            }
         }
         .task(id: observesLocalState ? progressRetry : nil) {
             if observesLocalState { await local.observeProgress() }
@@ -488,38 +520,53 @@ struct OnlineDetailView: View {
         let titles = DetailTitlePresentation(sourceTitles: sourceTitles, fallbackTitle: summary.title,
             preferred: preferred, showsSubtitle: preferences.value.showsGallerySubtitle)
         return VStack(alignment: .leading, spacing: 12) {
+            if hasPresentedSummary, let secondary = titles.secondary {
+                Text(verbatim: secondary).font(.subheadline).foregroundStyle(.secondary)
+                    .lineLimit(2).truncationMode(.tail)
+                    .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                    .detailSectionEntrance(firstSummaryEntrance?.cue(for: .subtitle), player: summaryEntrancePlayer)
+            }
             HStack(alignment: .top, spacing: 12) {
                 detailCover(summary)
                 VStack(alignment: .leading, spacing: 6) {
-                    if !waitingForTitle {
-                        Text(verbatim: titles.primary).font(.subheadline).foregroundStyle(.primary)
-                            .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
-                    }
+                    Text(verbatim: waitingForTitle ? "" : titles.primary)
+                        .font(.subheadline).foregroundStyle(.primary)
+                        .lineLimit(3, reservesSpace: true).truncationMode(.tail)
+                        .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
                     if hasPresentedSummary, let uploader = summary.uploader {
                         uploaderName(uploader)
                             .detailSectionEntrance(firstSummaryEntrance?.cue(for: .uploader), player: summaryEntrancePlayer)
                     }
                     Spacer(minLength: 8)
-                    if hasPresentedSummary, summary.postedAt != nil || summary.category != nil {
-                        dateAndCategory(summary)
-                            .frame(maxWidth: .infinity, alignment: .trailing)
-                            .detailSectionEntrance(firstSummaryEntrance?.cue(for: .dateCategory), player: summaryEntrancePlayer)
-                    }
                     if let detail {
                         ViewThatFits(in: .horizontal) {
-                            HStack(spacing: 6) { favoriteButtons(detail); readButton }
-                            VStack(alignment: .trailing, spacing: 8) { HStack { favoriteButtons(detail) }; readButton }
+                            HStack(spacing: 6) {
+                                headerCategory(summary)
+                                Spacer(minLength: 0)
+                                favoriteButtons(detail)
+                                readButton.fixedSize()
+                            }
+                            HStack(spacing: 4) {
+                                headerCategory(summary)
+                                Spacer(minLength: 0)
+                                favoriteButtons(detail)
+                                readButton.labelStyle(.titleOnly).font(.subheadline).fixedSize()
+                            }
+                            VStack(alignment: .leading, spacing: 6) {
+                                headerCategory(summary)
+                                HStack(spacing: 6) {
+                                    Spacer(minLength: 0)
+                                    favoriteButtons(detail)
+                                    readButton.labelStyle(.titleOnly)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                            }
                         }.frame(maxWidth: .infinity, alignment: .trailing)
                             .detailSectionEntrance(firstContentEntrance?.cue(for: .reading), player: bodyEntrancePlayer)
                     }
                 }.frame(minHeight: 156, alignment: .topLeading).frame(maxWidth: .infinity, alignment: .leading)
             }
             websiteFavoriteFeedback
-            if hasPresentedSummary, let secondary = titles.secondary {
-                Text(verbatim: secondary).font(.subheadline).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
-                    .detailSectionEntrance(firstSummaryEntrance?.cue(for: .subtitle), player: summaryEntrancePlayer)
-            }
             if let detail {
                 let information = GalleryInformation(detail: detail, url: galleryURL)
                 GalleryInfoBar(information: information, rating: model.headerRating) {
@@ -530,22 +577,10 @@ struct OnlineDetailView: View {
         }.padding(10)
     }
 
-    private func dateAndCategory(_ summary: GallerySummary) -> some View {
-        let fields = Group {
-            if let postedAt = summary.postedAt {
-                let date = postedAt.formatted(.iso8601.year().month().day())
-                Text(date).monospacedDigit()
-                    .accessibilityLabel("发布日期 \(date)")
-            }
-            if let category = summary.category {
-                GalleryCategoryBadge(category: category, fontSize: tagFontSize, shape: TagNamespaceColor.tagShape)
-            }
+    @ViewBuilder private func headerCategory(_ summary: GallerySummary) -> some View {
+        if let category = summary.category {
+            GalleryCategoryBadge(category: category, fontSize: categoryFontSize, shape: TagNamespaceColor.tagShape)
         }
-        return ViewThatFits(in: .horizontal) {
-            HStack { fields }
-            VStack(alignment: .trailing, spacing: 4) { fields }
-        }
-        .font(.system(size: tagFontSize))
     }
 
     private func detailActions(_ detail: GalleryDetail) -> some View {
@@ -939,7 +974,9 @@ struct OnlinePreview: View {
     private let onBitmapSize: ((PixelSize) -> Void)?
     private let key: PreviewBitmapKey
     private let bitmap: PreviewRenderMemory<PreviewBitmapKey, UIImage>.Entry
+    @Environment(\.galleryCoverSlot) private var coverSlot
     @State private var isVisible = false
+    private var shouldLoad: Bool { coverSlot?.near ?? (!deferUntilVisible || isVisible) }
     @State private var validated = false
     @State private var lastRequest: PreviewBitmapKey?
     @State private var failure: String?
@@ -984,7 +1021,8 @@ struct OnlinePreview: View {
         let loadedImage = (lastRequest == key && validated || mayShowCached) ? bitmap.value : nil
         let hashRequest = thumbnailHashRequest(for: loadedImage)
         let (renderedImage, blocked) = visibleImage(loadedImage, request: hashRequest)
-        let needsSize = mosaicArtwork != nil || onBitmapSize != nil || (libraryCoverSource != nil && libraryZoomSources != nil)
+        let tracksGeometry = coverSlot == nil && deferUntilVisible
+        let needsSize = coverSlot != nil || mosaicArtwork != nil || onBitmapSize != nil || (libraryCoverSource != nil && libraryZoomSources != nil)
         let renderedSize = needsSize ? renderedImage?.cgImage.flatMap {
             try? PixelSize(width: $0.width, height: $0.height)
         } : nil
@@ -1009,12 +1047,15 @@ struct OnlinePreview: View {
         }
         .clipped()
         .onChange(of: renderedSize, initial: true) { _, size in
-            if let size { onBitmapSize?(size) }
+            if let size {
+                onBitmapSize?(size)
+                if let url, let coverSlot { coverSlot.measured = .init(url: url, size: size) }
+            }
         }
         .onGeometryChange(for: Bool.self) { geometry in
-            geometry.isInPreviewViewport(margin:700)
+            tracksGeometry && geometry.isInPreviewViewport(margin:700)
         } action: { nearViewport in
-            if deferUntilVisible { isVisible = nearViewport }
+            if coverSlot == nil && deferUntilVisible { isVisible = nearViewport }
         }
         .task(id: hashRequest) {
             guard let hashRequest, let loadedImage, thumbnailHash?.request != hashRequest else { return }
@@ -1027,19 +1068,28 @@ struct OnlinePreview: View {
             failure = nil
             retryRevision = revision
         }
-        .task(id: PreviewTask(key: key, visible: !deferUntilVisible || isVisible,
+        .task(id: PreviewTask(key: key, visible: shouldLoad,
                               needsBitmap: bitmap.value == nil, retryRevision: retryRevision)) {
             // Offscreen cells keep a lightweight observable slot. Its image is
             // owned/evicted by the shared byte-bounded LRU, not unbounded State.
             if lastRequest != key { lastRequest = key; validated = false; failure = nil }
-            guard !deferUntilVisible || isVisible, url != nil else { return }
+            guard shouldLoad, url != nil else { return }
             do {
                 try await loader.validate(scope: scope)
                 try Task.checkCancellation(); validated = true
                 if bitmap.value != nil { PreviewBitmaps.shared.memory.touch(key); return }
                 guard failure == nil else { return }
+                let queue = coverSlot?.queue
                 let epoch = PreviewBitmaps.shared.epoch
-                let decoded = try await PreviewRasterDecoder.shared.image(for: key, loader: loader)
+                let decoded: CGImage
+                do {
+                    if let coverSlot { try await queue?.acquire(coverSlot) }
+                    defer { queue?.release() }
+                    try Task.checkCancellation()
+                    guard bitmap.value == nil, epoch == PreviewBitmaps.shared.epoch else { return }
+                    decoded = try await PreviewRasterDecoder.shared.image(for: key, loader: loader)
+                }
+                if let coverSlot { await queue?.groupReady(coverSlot) }
                 try await loader.validate(scope: scope)
                 try Task.checkCancellation()
                 guard epoch == PreviewBitmaps.shared.epoch else { return }
@@ -1086,7 +1136,7 @@ struct OnlinePreview: View {
             Group {
                 if let mosaicArtwork {
                     mosaicArtwork.content(image: image, pixelSize: size, in: geometry.size, opacity: opacity,
-                                          hostsNativeCover: !deferUntilVisible || isVisible) {
+                                          hostsNativeCover: shouldLoad) {
                         placeholderContent
                     }
                 } else if let libraryCoverSource, let libraryZoomSources {

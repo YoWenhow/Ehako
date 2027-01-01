@@ -31,7 +31,6 @@
 		EE8D3E5ECC9865C0FC409223 /* DownloadPageActivity.swift */ = { isa = PBXBuildFile; fileRef = 698CE19144055B0EC1B816FA /* DownloadPageActivity.swift */; };
 		EE7BE253A5357793B4E99F80 /* DownloadPageExportActions.swift */ = { isa = PBXBuildFile; fileRef = 538E788A5377F683AE04B62E /* DownloadPageExportActions.swift */; };
 		2EF9ACE4E7F0F515B8E4C528 /* DownloadResumeView.swift */ = { isa = PBXBuildFile; fileRef = 8F5D37DA411C52070F7C5FFC /* DownloadResumeView.swift */; };
-		52381C6ABE8773AA4321DEFC /* DownloadSheetPicker.swift */ = { isa = PBXBuildFile; fileRef = 4C56ACA5ED9836CDC6D0F594 /* DownloadSheetPicker.swift */; };
 		5B7B01AFB0829F45D5186C71 /* DownloadsView.swift */ = { isa = PBXBuildFile; fileRef = EC26DB751391F2B62AA59446 /* DownloadsView.swift */; };
 		167387DBFBF85AB1F133EE82 /* EditDismissal.swift */ = { isa = PBXBuildFile; fileRef = 9B97DC4EFFC3CEE7420A7092 /* EditDismissal.swift */; };
 		F00C8D00FA538F9FBF7FE824 /* ErosNativeApp.swift */ = { isa = PBXBuildFile; fileRef = 00D02006868DAF367A718B87 /* ErosNativeApp.swift */; };
@@ -83,6 +82,9 @@
 		DD66C30A547CDCFD0C8D8CDB /* PreviewBitmaps.swift */ = { isa = PBXBuildFile; fileRef = 25F55C1119529B4CA331B5D2 /* PreviewBitmaps.swift */; };
 		5CF71484E62D7EC6D89469F6 /* PreviewImageArrival.swift */ = { isa = PBXBuildFile; fileRef = 72CDA31A423895DD98D87BA5 /* PreviewImageArrival.swift */; };
 		D309DD5AF18D2D6BC2620498 /* PrivacyController.swift */ = { isa = PBXBuildFile; fileRef = C8017E5E9DEC953338F0F4CF /* PrivacyController.swift */; };
+		D10DE095EA2BCC59C70F428E /* Diagnostics/DiagnosticSection.swift */ = { isa = PBXBuildFile; fileRef = 3869072B4D45F073A6473897 /* Diagnostics/DiagnosticSection.swift */; };
+		B82F5425A87EF029F5610B45 /* Diagnostics/Report.swift */ = { isa = PBXBuildFile; fileRef = 3E38793C819A2069B2CB96AA /* Diagnostics/Report.swift */; };
+		46B80925849D677E96502C1E /* Diagnostics/RuntimeDiagnostics.swift */ = { isa = PBXBuildFile; fileRef = 1E066D4474E308704A86D7C4 /* Diagnostics/RuntimeDiagnostics.swift */; };
 		7B1DDAA7A30DA0B3F99F783F /* QuickSearchSheet.swift */ = { isa = PBXBuildFile; fileRef = BA648763D0ABBC24D393CC12 /* QuickSearchSheet.swift */; };
 		D84C76A43D10C09D99AE9984 /* ReaderAnimatedImageView.swift */ = { isa = PBXBuildFile; fileRef = 2C103E1CCA062E0F259B2D1E /* ReaderAnimatedImageView.swift */; };
 		9D2D8A181873EC3883C25662 /* ReaderImageMemory.swift */ = { isa = PBXBuildFile; fileRef = 0BB38206087DE1FAAB2C6097 /* ReaderImageMemory.swift */; };
@@ -158,7 +160,6 @@
 		698CE19144055B0EC1B816FA /* DownloadPageActivity.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DownloadPageActivity.swift; sourceTree = "<group>"; };
 		538E788A5377F683AE04B62E /* DownloadPageExportActions.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DownloadPageExportActions.swift; sourceTree = "<group>"; };
 		8F5D37DA411C52070F7C5FFC /* DownloadResumeView.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DownloadResumeView.swift; sourceTree = "<group>"; };
-		4C56ACA5ED9836CDC6D0F594 /* DownloadSheetPicker.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DownloadSheetPicker.swift; sourceTree = "<group>"; };
 		EC26DB751391F2B62AA59446 /* DownloadsView.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DownloadsView.swift; sourceTree = "<group>"; };
 		9B97DC4EFFC3CEE7420A7092 /* EditDismissal.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EditDismissal.swift; sourceTree = "<group>"; };
 		00D02006868DAF367A718B87 /* ErosNativeApp.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ErosNativeApp.swift; sourceTree = "<group>"; };
@@ -210,6 +211,9 @@
 		25F55C1119529B4CA331B5D2 /* PreviewBitmaps.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PreviewBitmaps.swift; sourceTree = "<group>"; };
 		72CDA31A423895DD98D87BA5 /* PreviewImageArrival.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PreviewImageArrival.swift; sourceTree = "<group>"; };
 		C8017E5E9DEC953338F0F4CF /* PrivacyController.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PrivacyController.swift; sourceTree = "<group>"; };
+		3869072B4D45F073A6473897 /* Diagnostics/DiagnosticSection.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Diagnostics/DiagnosticSection.swift; sourceTree = "<group>"; };
+		3E38793C819A2069B2CB96AA /* Diagnostics/Report.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Diagnostics/Report.swift; sourceTree = "<group>"; };
+		1E066D4474E308704A86D7C4 /* Diagnostics/RuntimeDiagnostics.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Diagnostics/RuntimeDiagnostics.swift; sourceTree = "<group>"; };
 		BA648763D0ABBC24D393CC12 /* QuickSearchSheet.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QuickSearchSheet.swift; sourceTree = "<group>"; };
 		2C103E1CCA062E0F259B2D1E /* ReaderAnimatedImageView.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReaderAnimatedImageView.swift; sourceTree = "<group>"; };
 		0BB38206087DE1FAAB2C6097 /* ReaderImageMemory.swift */ = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReaderImageMemory.swift; sourceTree = "<group>"; };
@@ -367,7 +371,6 @@
 				698CE19144055B0EC1B816FA /* DownloadPageActivity.swift */,
 				538E788A5377F683AE04B62E /* DownloadPageExportActions.swift */,
 				8F5D37DA411C52070F7C5FFC /* DownloadResumeView.swift */,
-				4C56ACA5ED9836CDC6D0F594 /* DownloadSheetPicker.swift */,
 				EC26DB751391F2B62AA59446 /* DownloadsView.swift */,
 				DB5E45A3C79C10EF7E3A4979 /* LocalDownloadCover.swift */,
 				9EC52C9863566E8B6F0A1D78 /* MoveDownloadsSheet.swift */,
@@ -442,6 +445,16 @@
 			name = Components;
 			sourceTree = "<group>";
 		};
+		C94AEC360C4EAF1F16027135 /* Diagnostics */ = {
+			isa = PBXGroup;
+			children = (
+				3869072B4D45F073A6473897 /* Diagnostics/DiagnosticSection.swift */,
+				3E38793C819A2069B2CB96AA /* Diagnostics/Report.swift */,
+				1E066D4474E308704A86D7C4 /* Diagnostics/RuntimeDiagnostics.swift */,
+			);
+			name = Diagnostics;
+			sourceTree = "<group>";
+		};
 		93B51899E88968339F5D7BC1 /* Sources/ErosNative */ = {
 			isa = PBXGroup;
 			children = (
@@ -452,6 +465,7 @@
 				68B5E981BB8F2B766FE2BF7A /* Reader */,
 				B7EFEBB2E9E981BFA8FC7228 /* Settings and Accounts */,
 				A869CBCA2429B6864863B2B6 /* Components */,
+				C94AEC360C4EAF1F16027135 /* Diagnostics */,
 			);
 			name = Ehako;
 			sourceTree = "<group>";
@@ -620,7 +634,6 @@
 				EE8D3E5ECC9865C0FC409223 /* DownloadPageActivity.swift */,
 				EE7BE253A5357793B4E99F80 /* DownloadPageExportActions.swift */,
 				2EF9ACE4E7F0F515B8E4C528 /* DownloadResumeView.swift */,
-				52381C6ABE8773AA4321DEFC /* DownloadSheetPicker.swift */,
 				5B7B01AFB0829F45D5186C71 /* DownloadsView.swift */,
 				167387DBFBF85AB1F133EE82 /* EditDismissal.swift */,
 				F00C8D00FA538F9FBF7FE824 /* ErosNativeApp.swift */,
@@ -672,6 +685,9 @@
 				DD66C30A547CDCFD0C8D8CDB /* PreviewBitmaps.swift */,
 				5CF71484E62D7EC6D89469F6 /* PreviewImageArrival.swift */,
 				D309DD5AF18D2D6BC2620498 /* PrivacyController.swift */,
+				D10DE095EA2BCC59C70F428E /* Diagnostics/DiagnosticSection.swift */,
+				B82F5425A87EF029F5610B45 /* Diagnostics/Report.swift */,
+				46B80925849D677E96502C1E /* Diagnostics/RuntimeDiagnostics.swift */,
 				7B1DDAA7A30DA0B3F99F783F /* QuickSearchSheet.swift */,
 				D84C76A43D10C09D99AE9984 /* ReaderAnimatedImageView.swift */,
 				9D2D8A181873EC3883C25662 /* ReaderImageMemory.swift */,

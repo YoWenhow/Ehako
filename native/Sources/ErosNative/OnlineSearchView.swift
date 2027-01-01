@@ -245,6 +245,7 @@ private struct SearchContentView: View {
             if focused { showingAssistance = true }
         }
         .onChange(of: searchNavigation.searchPresented) { _, presented in
+            TraceInbox.shared.event(.search,presented ? .focus : .blur)
             if !presented { showingAssistance = false; searchNavigation.cancel() }
         }
         .onAppear(perform: restoreDraft)

@@ -9,13 +9,22 @@ import ErosCore
 public struct BoundedImageTransport: HTTPTransport {
     public let policy: NetworkPolicy
     public let maximumBytes: Int
-    private let configuration: URLSessionConfiguration
+    private let pool: ForegroundConnectionPool
     private let gate = RequestGate(limit: 2)
     public init(policy: NetworkPolicy, maximumBytes: Int = 24 * 1024 * 1024) {
-        self.policy = policy; self.maximumBytes = maximumBytes; configuration = .ephemeral
+        self.init(policy: policy, maximumBytes: maximumBytes, configuration: .ephemeral)
     }
     init(policy: NetworkPolicy, maximumBytes: Int, configuration: URLSessionConfiguration) {
-        self.policy = policy; self.maximumBytes = maximumBytes; self.configuration = configuration
+        self.policy = policy; self.maximumBytes = maximumBytes
+        // Share connections between pages, never with the credentialed site transport.
+        let config = configuration.copy() as! URLSessionConfiguration
+        config.httpCookieStorage = nil
+        config.httpShouldSetCookies = false
+        config.urlCredentialStorage = nil
+        config.urlCache = nil
+        config.timeoutIntervalForRequest = 20
+        config.timeoutIntervalForResource = 45
+        pool = ForegroundConnectionPool(config)
     }
     public func send(request: HTTPRequest) async throws -> HTTPResponse {
         do { try policy.validate(request) }
@@ -31,7 +40,11 @@ public struct BoundedImageTransport: HTTPTransport {
     private func perform(_ request: HTTPRequest) async throws -> HTTPResponse {
         var current = request
         for hop in 0...3 {
-            let receiver = BoundedResponseReceiver(request: current, maximumBytes: maximumBytes, configuration: configuration)
+            var wire = URLRequest(url: current.url, timeoutInterval: 20)
+            wire.allHTTPHeaderFields = current.headers
+            wire.httpShouldHandleCookies = false
+            let receiver = BoundedResponseReceiver(request: current, maximumBytes: maximumBytes,
+                session: pool.session, wire: wire, delegate: pool.delegate, reportsProgress: true)
             let started = Date()
             let response: HTTPResponse
             do { response = try await withTaskCancellationHandler {
@@ -76,6 +89,7 @@ final class BoundedResponseReceiver: NSObject, URLSessionDataDelegate, @unchecke
         case shared(URLSession, URLRequest, ForegroundResponseDelegate)
     }
     private let connection: Connection
+    private let reportsProgress: Bool
     private let submit: (@Sendable (URLSessionDataTask) async throws -> Void)?
     private var body = Data()
     private var response: HTTPURLResponse?
@@ -86,9 +100,12 @@ final class BoundedResponseReceiver: NSObject, URLSessionDataDelegate, @unchecke
     private var cancelled = false
     init(request: HTTPRequest, maximumBytes: Int, configuration: URLSessionConfiguration, submit: (@Sendable (URLSessionDataTask) async throws -> Void)? = nil) {
         self.submit = submit
+        self.reportsProgress = true
         self.request = request; self.maximumBytes = maximumBytes; self.connection = .dedicated(configuration)
     }
-    init(request: HTTPRequest, maximumBytes: Int, session: URLSession, wire: URLRequest, delegate: ForegroundResponseDelegate) {
+    init(request: HTTPRequest, maximumBytes: Int, session: URLSession, wire: URLRequest,
+         delegate: ForegroundResponseDelegate, reportsProgress: Bool = false) {
+        self.reportsProgress = reportsProgress
         self.request = request; self.maximumBytes = maximumBytes
         self.connection = .shared(session, wire, delegate); self.submit = nil
     }
@@ -162,7 +179,7 @@ final class BoundedResponseReceiver: NSObject, URLSessionDataDelegate, @unchecke
         if !tooLarge { body.append(data) }
         let received=Int64(body.count),expected=response?.expectedContentLength ?? -1
         lock.unlock()
-        if !tooLarge, case .dedicated = connection { TransferProgress.shared.update(id:request.id.uuidString,received:received,expected:expected,delta:Int64(data.count)) }
+        if !tooLarge, reportsProgress { TransferProgress.shared.update(id:request.id.uuidString,received:received,expected:expected,delta:Int64(data.count)) }
         if tooLarge { finish(.failure(AppError.unsupportedContent)) }
     }
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,

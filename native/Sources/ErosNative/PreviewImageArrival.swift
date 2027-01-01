@@ -8,7 +8,9 @@ struct PreviewImageArrival<Key: Hashable, Content: View>: View {
     let memory: PreviewRenderMemory<Key, UIImage>
     @ViewBuilder let content: (Double) -> Content
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var visible = false
+    @Environment(\.galleryCoverSlot) private var coverSlot
+    @State private var visibleInScrollView = false
+    private var visible: Bool { coverSlot?.visible ?? visibleInScrollView }
     @State private var state = PreviewArrivalState<Key>()
 
     private struct Presentation: Equatable {
@@ -18,9 +20,10 @@ struct PreviewImageArrival<Key: Hashable, Content: View>: View {
     }
 
     var body: some View {
+        let tracksGeometry = coverSlot == nil
         let waits = !reduceMotion && visible && state.waitsForImage(key) && !memory.hasPresented(key)
         content(waits ? 0 : 1)
-            .onGeometryChange(for: Bool.self) { $0.isInPreviewViewport() } action: { visible = $0 }
+            .onGeometryChange(for: Bool.self) { tracksGeometry && $0.isInPreviewViewport() } action: { if coverSlot == nil { visibleInScrollView = $0 } }
             .onChange(of: Presentation(key: key, ready: ready, visible: visible), initial: true) { _, next in
                 let animate = next.ready && next.visible && waits
                 var updated = state
@@ -33,7 +36,7 @@ struct PreviewImageArrival<Key: Hashable, Content: View>: View {
                 }
             }
             .onDisappear {
-                visible = false
+                visibleInScrollView = false
                 state = PreviewArrivalState()
             }
     }

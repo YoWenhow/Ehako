@@ -38,6 +38,7 @@ extension SiteReadSession {
 @MainActor final class NativeNavigationModel:ObservableObject {
     @Published private(set) var paths:[[OnlineRoute]]=[[],[],[],[]]
     @Published private(set) var selectedTab=0
+    let arrivalTrace = RouteArrivalTrace()
     @Published private var downloadSelectionRoute: OnlineRoute?
     @Published private(set) var reader: ReaderPresentation?
     private let gate=NavigationIntentGate()
@@ -50,6 +51,7 @@ extension SiteReadSession {
     private(set) var contexts:[SessionScope:LinkBrowseContext]=[:]
     func selection() -> Binding<Int> {
         Binding(get:{self.selectedTab},set:{ value in
+            if self.selectedTab != value { self.arrivalTrace.cancel() }
             self.gate.select(value)
             self.selectedTab=value
         })
@@ -67,6 +69,12 @@ extension SiteReadSession {
     private func replace(_ value:[OnlineRoute],tab:Int, nativeReturn: Bool = false) {
         guard paths[tab] != value else{return}
         if !nativeReturn && value.count < paths[tab].count { nativeReturns[tab].invalidate() }
+        arrivalTrace.cancel(in: tab)
+        if let route = value.last, value.count > paths[tab].count {
+            TraceInbox.shared.event(route.tracePage,.open)
+            arrivalTrace.expect(route, previous:paths[tab].last?.tabPageID, tab:tab, navigation:self)
+        }
+        if let route = paths[tab].last, value.count < paths[tab].count { TraceInbox.shared.event(route.tracePage,.close) }
         gate.invalidate(tab);paths[tab]=value
         if tab == 2, let downloadSelectionRoute, value.last != downloadSelectionRoute {
             self.downloadSelectionRoute = nil
@@ -335,6 +343,7 @@ struct OnlineRouteHost:View {
             guard !isOnlineSearch else { return }
             searchNavigation?.finishDeparture(removed: !navigation.paths[tab].contains(route))
         }
+        .onAppear { navigation.arrivalTrace.appeared(route, tab:tab) }
         .modifier(GalleryRouteTransition(route: route, reduceMotion: reduceMotion, outerOwnsTransition: outerOwnsTransition))
         .background {
             if !outerOwnsTransition {

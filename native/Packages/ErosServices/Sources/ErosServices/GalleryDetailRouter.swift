@@ -9,12 +9,27 @@ public struct GalleryDetailReadSource: Sendable {
         self.request = request
         self.repository = repository
     }
+
+    func fetch(policy: PageReadPolicy, queryID: UUID) async throws -> RoutedGalleryDetail {
+        let result: RoutedGalleryDetail
+        if let live = repository as? LiveGalleryRepository {
+            let (read, first) = try await live.readDetailPage(request: request, policy: policy, previewID: queryID)
+            result = RoutedGalleryDetail(read: read, source: self, first: first)
+        } else {
+            result = RoutedGalleryDetail(read: try await repository.readDetail(request: request, policy: policy), source: self)
+        }
+        try Task.checkCancellation()
+        guard result.detail.summary.reference == request.reference else { throw AppError.parseMismatch }
+        return result
+    }
 }
 
 struct RoutedGalleryDetail: Sendable {
     let read: GalleryDetailRead
     var detail: GalleryDetail { read.detail }
     let source: GalleryDetailReadSource
+    typealias FirstPage = Result<PagedResult<GalleryThumbnail>, AppError>
+    var first: FirstPage? = nil
 }
 
 /// Selects the read side of the detail screen. A different site never supplies mutation state.
@@ -30,8 +45,8 @@ public actor GalleryDetailRouter {
         self.ehSource = ehSource
     }
 
-    func load(_ original: GalleryDetailReadSource, policy: PageReadPolicy = .preferCache) async throws -> RoutedGalleryDetail {
-        let operation = UUID()
+    func load(_ original: GalleryDetailReadSource, policy: PageReadPolicy = .preferCache,
+              queryID operation: UUID = UUID()) async throws -> RoutedGalleryDetail {
         do {
             let detail = try await loadRouted(original, policy: policy, logID: operation)
             AppLog.shared.scheduleOperation(area: "detail", phase: "load", outcome: .succeeded, request: operation)
@@ -52,17 +67,17 @@ public actor GalleryDetailRouter {
         if state.pageCacheAuthority.isOfflineOnly {
             // After a cold restore, only a fresh connection failure can authorize an EH snapshot.
             do {
-                return try await fetchOriginal(original, policy: policy)
+                return try await fetchOriginal(original, policy: policy, queryID: logID)
             } catch let error as AppError where error.isConnectionUnavailable && policy == .preferCache {
                 guard let target = try await preferredSource(request) else { throw error }
-                return try await fetchPreferred(target, for: request, policy: policy)
+                return try await fetchPreferred(target, for: request, policy: policy, queryID: logID)
             }
         }
         if let target = try await preferredSource(request) {
             var absentOnEH = false
             var removalOnEH: AppError?
             do {
-                return try await fetchPreferred(target, for: request, policy: policy)
+                return try await fetchPreferred(target, for: request, policy: policy, queryID: logID)
             } catch let error as AppError {
                 switch error {
                 case .notFound, .httpStatus(404), .httpStatus(410): absentOnEH = true
@@ -79,9 +94,9 @@ public actor GalleryDetailRouter {
                     outcome: .recovered(AppDiagnosticCode.from(error)), request: logID)
             }
             try await sessions.checkNetwork(request.scope)
-            let fallback: GalleryDetailRead
+            let fallback: RoutedGalleryDetail
             do {
-                fallback = try await fetch(original, policy: policy)
+                fallback = try await original.fetch(policy: policy, queryID: logID)
             } catch let error as AppError {
                 try await sessions.checkNetwork(request.scope)
                 switch error {
@@ -96,10 +111,10 @@ public actor GalleryDetailRouter {
                 if exOnly.count == 256 { exOnly.removeAll(keepingCapacity: true) }
                 exOnly.insert(request.reference)
             }
-            return RoutedGalleryDetail(read: fallback, source: original)
+            return fallback
         }
 
-        return try await fetchOriginal(original, policy: policy)
+        return try await fetchOriginal(original, policy: policy, queryID: logID)
     }
 
     private func preferredSource(_ request: GalleryRequest) async throws -> GalleryDetailReadSource? {
@@ -113,24 +128,17 @@ public actor GalleryDetailRouter {
     }
 
     private func fetchPreferred(_ target: GalleryDetailReadSource, for request: GalleryRequest,
-                                policy: PageReadPolicy) async throws -> RoutedGalleryDetail {
-        let remote = try await fetch(target, policy: policy)
+                                policy: PageReadPolicy, queryID: UUID) async throws -> RoutedGalleryDetail {
+        let remote = try await target.fetch(policy: policy, queryID: queryID)
         try await sessions.checkNetwork(request.scope)
         let projected = try present(remote.detail, reference: request.reference)
-        return RoutedGalleryDetail(read: GalleryDetailRead(detail: projected, capturedAt: remote.capturedAt,
-            fromCache: remote.fromCache), source: target)
+        return RoutedGalleryDetail(read: GalleryDetailRead(detail: projected, capturedAt: remote.read.capturedAt,
+            fromCache: remote.read.fromCache), source: target, first: remote.first)
     }
 
-    private func fetchOriginal(_ original: GalleryDetailReadSource, policy: PageReadPolicy) async throws -> RoutedGalleryDetail {
-        let detail = try await fetch(original, policy: policy)
+    private func fetchOriginal(_ original: GalleryDetailReadSource, policy: PageReadPolicy, queryID: UUID) async throws -> RoutedGalleryDetail {
+        let detail = try await original.fetch(policy: policy, queryID: queryID)
         try await sessions.checkNetwork(original.request.scope)
-        return RoutedGalleryDetail(read: detail, source: original)
-    }
-
-    private func fetch(_ source: GalleryDetailReadSource, policy: PageReadPolicy) async throws -> GalleryDetailRead {
-        let detail = try await source.repository.readDetail(request: source.request, policy: policy)
-        try Task.checkCancellation()
-        guard detail.detail.summary.reference == source.request.reference else { throw AppError.parseMismatch }
         return detail
     }
 
@@ -139,7 +147,7 @@ public actor GalleryDetailRouter {
         let summary = try GallerySummary(reference: reference, title: original.title, coverURL: original.coverURL,
             category: original.category, uploader: original.uploader, pageCount: original.pageCount, rating: original.rating,
             listTags: original.listTags, postedAt: original.postedAt, sourceTitles: original.sourceTitles,
-            webtoonTagged: original.webtoonTagged)
+            webtoonTagged: original.webtoonTagged, coverSize: original.coverSize)
         return GalleryDetail(summary: summary, originalTitle: detail.originalTitle, translatedTitle: detail.translatedTitle,
             tags: detail.tags, thumbnailPageCount: detail.thumbnailPageCount, availability: detail.availability,
             sourceTitles: detail.sourceTitles, infoMetadata: detail.infoMetadata)

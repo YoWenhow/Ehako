@@ -25,6 +25,27 @@ final class PersistenceTests: XCTestCase {
         let job = try DownloadJob(id: id,scope: scope,reference: summary(scope: scope).reference,state: state,totalPages: NonnegativeCount(2),completedPages: NonnegativeCount(1),generation: generation)
         return try DownloadSnapshot(job: job,pages: [DownloadPage(jobID: id,index: PageIndex(0),state: .completed,relativePath: RelativePath("downloads/\(id)/0.jpg"),size: NonnegativeCount(120)),DownloadPage(jobID: id,index: PageIndex(1),state: .pending)])
     }
+    func testMeasuredCoverFillsOnlyMatchingEditionAndSurvivesSparseUpdates() async throws {
+        let db = try SQLiteDatabase(url: url)
+        let ref = try summary().reference
+        let first = URL(string: "https://example.invalid/first.jpg")!
+        let second = URL(string: "https://example.invalid/second.jpg")!
+        let size = try PixelSize(width: 320, height: 490)
+        let old = try GallerySummary(reference: ref, title: "First", coverURL: first, pageCount: NonnegativeCount(3))
+        try await db.saveGallery(old, scope: scope)
+        try await db.fillCoverSize(size, url: first, reference: ref, scope: scope)
+        try await db.saveGallery(old, scope: scope)
+        let stored = try await db.gallery(galleryID: ref.key.galleryID, scope: scope)
+        XCTAssertEqual(stored?.coverSize, size)
+        let new = try GallerySummary(reference: ref, title: "New", coverURL: second)
+        try await db.saveGallery(new, scope: scope)
+        try await db.fillCoverSize(size, url: first, reference: ref, scope: scope)
+        let changed = try await db.gallery(galleryID: ref.key.galleryID, scope: scope)
+        XCTAssertNil(changed?.coverSize)
+        XCTAssertEqual(changed?.pageCount?.value, 3)
+        XCTAssertEqual(changed?.title, "New")
+    }
+
     func testMigrationIdempotencyAndReopenAllStores() async throws {
         let db = try SQLiteDatabase(url: url)
         let version = try await db.schemaVersion(); XCTAssertEqual(version,Schema.migrations.count)

@@ -61,7 +61,7 @@ actor PreviewRasterDecoder {
         let sourceKey = SourceKey(url: url, scope: key.scope)
         if let width = key.width, let height = key.height, let sprite = sprites.value(for: sourceKey) {
             let result = try crop(sprite, width: width, height: height, offset: key.offset)
-            await persist(result, disk: disk, key: diskKey, scope: key.scope, ticket: ticket)
+            persist(result, disk: disk, key: diskKey, scope: key.scope, ticket: ticket)
             return result
         }
         let data = try await loader.load(url: url, scope: key.scope)
@@ -70,7 +70,7 @@ actor PreviewRasterDecoder {
         // Other crops of this same sprite may have completed while awaiting IO.
         if let width = key.width, let height = key.height, let sprite = sprites.value(for: sourceKey) {
             let result = try crop(sprite, width: width, height: height, offset: key.offset)
-            await persist(result, disk: disk, key: diskKey, scope: key.scope, ticket: ticket)
+            persist(result, disk: disk, key: diskKey, scope: key.scope, ticket: ticket)
             return result
         }
         guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
@@ -94,7 +94,7 @@ actor PreviewRasterDecoder {
             result = try raster(decoded)
         }
         try Task.checkCancellation()
-        await persist(result, disk: disk, key: diskKey, scope: key.scope, ticket: ticket)
+        persist(result, disk: disk, key: diskKey, scope: key.scope, ticket: ticket)
         return result
     }
     private func restore(_ raster: PreviewRaster) -> CGImage? {
@@ -106,13 +106,15 @@ actor PreviewRasterDecoder {
             provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent)
     }
     private func persist(_ image: CGImage, disk: PreviewRasterDiskCache?, key: PreviewRasterKey,
-                         scope: SessionScope, ticket: UInt64?) async {
+                         scope: SessionScope, ticket: UInt64?) {
         guard let disk, let ticket, image.bytesPerRow == image.width * 4,
               let bytes = image.dataProvider?.data, let pointer = CFDataGetBytePtr(bytes),
               let raster = try? PreviewRaster(width: image.width, height: image.height,
                 pixels: Data(bytes: pointer, count: image.bytesPerRow * image.height)) else { return }
         // Cache IO failure never turns a successfully fetched image into a failure.
-        try? await disk.write(raster, key: key, scope: scope, ticket: ticket)
+        Task(priority: .utility) {
+            try? await disk.write(raster, key: key, scope: scope, ticket: ticket)
+        }
     }
     private func crop(_ sprite: CGImage, width: Int, height: Int, offset: Int) throws -> CGImage {
         try Task.checkCancellation()
@@ -135,5 +137,67 @@ actor PreviewRasterDecoder {
         context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
         guard let result = context.makeImage() else { throw AppError.unsupportedContent }
         return result
+    }
+}
+
+/// Only covers compete for these slots. Each preview still owns its task and
+/// the loader still coalesces consumers of the same scoped URL.
+@MainActor final class GalleryCoverQueue {
+    private struct Waiting {
+        let slot: GalleryCoverSlot
+        let resume: CheckedContinuation<Void, any Error>
+    }
+    private var waiting: [UUID: Waiting] = [:]
+    private var ready: [(GalleryCoverSlot, CheckedContinuation<Void, Never>)] = []
+    private var active = 0
+    private var scheduled = false
+
+    func acquire(_ slot: GalleryCoverSlot) async throws {
+        let id = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                waiting[id] = Waiting(slot: slot, resume: continuation)
+                schedule()
+            }
+        } onCancel: {
+            Task { @MainActor in self.waiting.removeValue(forKey: id)?.resume.resume(throwing: CancellationError()) }
+        }
+    }
+
+    // Coalesce nearby completions for one layout update. A stalled request
+    // never holds up a ready group, and memory hits skip the queue entirely.
+    func groupReady(_ slot: GalleryCoverSlot) async {
+        await withCheckedContinuation { continuation in
+            ready.append((slot, continuation))
+            guard ready.count == 1 else { return }
+            Task {
+                try? await Task.sleep(for: .milliseconds(16))
+                let group = ready.sorted { $0.0.order < $1.0.order }
+                ready.removeAll()
+                for (_, continuation) in group { continuation.resume() }
+            }
+        }
+    }
+
+    func release() {
+        active -= 1
+        schedule()
+    }
+
+    private func schedule() {
+        guard !scheduled, !waiting.isEmpty else { return }
+        scheduled = true
+        DispatchQueue.main.async { [self] in
+            scheduled = false
+            while active < 4, let next = waiting.min(by: { $0.value.slot.order < $1.value.slot.order }) {
+                waiting[next.key] = nil
+                guard next.value.slot.near else {
+                    next.value.resume.resume(throwing: CancellationError())
+                    continue
+                }
+                active += 1
+                next.value.resume.resume()
+            }
+        }
     }
 }

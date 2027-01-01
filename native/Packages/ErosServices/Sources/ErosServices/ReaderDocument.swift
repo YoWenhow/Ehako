@@ -126,6 +126,9 @@ public actor ReaderDocument {
         pages[page.index] = page
     }
 
+    /// Inspect only locators already resolved for this document. Never advances its cursor.
+    public func cachedPage(at index: PageIndex) -> ReaderPage? { pages[index] }
+
     public func page(at index: PageIndex) async throws -> ReaderPage {
         let summary = try await prepare()
         guard index.value < summary.pageCount!.value else { throw AppError.invalidInput }

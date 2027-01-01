@@ -252,6 +252,23 @@ final class ParsingTests: XCTestCase {
         XCTAssertEqual(items.map { $0.postedAt?.timeIntervalSince1970 }, [1709209380, nil, 1577836800])
         XCTAssertEqual(items.map(\.rating), [3.5, nil, 3.5])
     }
+    func testCoverFootprintUsesOnlyPairedImageDimensions() throws {
+        let f = try load("list-thumbnail-captured")
+        func first(_ replacement: String) throws -> GallerySummary {
+            let html = f.html.replacingOccurrences(of: #"style="height:354px;width:250px;top:-7px""#, with: replacement)
+            return try XCTUnwrap(GalleryListParser(policy: policy).parse(response(f, html: html), context: f.context).items.first)
+        }
+        let page = try GalleryListParser(policy: policy).parse(f.response, context: f.context)
+        XCTAssertEqual(page.items.compactMap(\.coverSize).count, 25)
+        XCTAssertEqual(page.items.first?.coverSize, try PixelSize(width: 250, height: 354))
+        let item = try first(#"width="160" height="200""#)
+        XCTAssertEqual(try item.withRating(3).coverSize, try PixelSize(width: 160, height: 200))
+        XCTAssertEqual(try JSONDecoder().decode(GallerySummary.self, from: JSONEncoder().encode(item)), item)
+        XCTAssertNil(try first(#"style="max-width:150px;height:200px""#).coverSize)
+        XCTAssertNil(try first(#"width="0" height="200""#).coverSize)
+        XCTAssertNil(try first("").coverSize)
+    }
+
     func testThumbnailListDisplayMetadataIsOptional() throws {
         let f = try load("list-thumbnail-captured")
         let items = try GalleryListParser(policy: policy).parse(f.response, context: f.context).items
@@ -405,6 +422,16 @@ final class ParsingTests: XCTestCase {
         XCTAssertThrowsError(try GalleryListParser(policy: policy).parse(binary, context: f.context))
         XCTAssertThrowsError(try GalleryListParser(policy: policy).parse(response(f, html: "<html><table><tr><td>broken"), context: f.context))
     }
+    func testDetailCoverFootprintRequiresTwoValidPixelDimensions() throws {
+        let fixture = try load("detail-basic")
+        for css in ["width:180px; height: 278px;", "width:0px;height:100px;", "width:100%;height:100px;"] {
+            let html = fixture.html.replacingOccurrences(of: "background-image:", with: css + "background-image:")
+            let summary = try GalleryDetailParser(policy: policy).parse(response(fixture, html: html), reference: ref()).summary
+            XCTAssertNotNil(summary.coverURL)
+            XCTAssertEqual(summary.coverSize, css.hasPrefix("width:180") ? try PixelSize(width: 180, height: 278) : nil)
+        }
+    }
+
     func testDetailSummaryCarriesTagsAndPostedTimeForHistoryCards() throws {
         let f = try load("detail-basic")
         let html = f.html.replacingOccurrences(of: "<td>Length:</td>", with: "<td>Posted:</td><td>2020-01-01 00:00</td></tr><tr><td>Length:</td>")

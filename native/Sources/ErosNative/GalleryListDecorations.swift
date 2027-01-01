@@ -12,16 +12,6 @@ enum GalleryCategoryPalette {
         "Asian Porn": (0x9575CD,0x963C7F), "Misc": (0xF06292,0xBC5B7B),
         "Private": (0x5A5A5D,0x464649)
     ]
-    static func foreground(for category: String, scheme: ColorScheme) -> Color {
-        guard let pair = colors[category] else { return .primary }
-        let rgb = scheme == .dark ? pair.1 : pair.0
-        func linear(_ component: UInt32) -> Double {
-            let v = Double(component & 255) / 255
-            return v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4)
-        }
-        let luminance = 0.2126 * linear(rgb >> 16) + 0.7152 * linear(rgb >> 8) + 0.0722 * linear(rgb)
-        return 1.05 / (luminance + 0.05) >= 4.5 ? .white : .black
-    }
     static func color(for category: String, scheme: ColorScheme) -> Color? {
         guard let pair = colors[category] else { return nil }
         let rgb = scheme == .dark ? pair.1 : pair.0
@@ -47,7 +37,7 @@ struct GalleryCategoryBadge: View {
         let color = GalleryCategoryPalette.color(for: category, scheme: scheme)
         TranslatedCategoryText(category: category).font(.system(size: fontSize ?? defaultFontSize))
             .fixedSize(horizontal: false, vertical: true)
-            .foregroundStyle(contrast == .increased || color == nil ? Color.primary : GalleryCategoryPalette.foreground(for:category, scheme:scheme))
+            .foregroundStyle(contrast == .increased || color == nil ? Color.primary : .white)
             .padding(.horizontal, 4).padding(.vertical, 2.5)
             .background(contrast == .increased ? Color(uiColor: .systemBackground) : (color ?? Color(uiColor: .systemBackground)),
                 in: shape)

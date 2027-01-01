@@ -74,10 +74,12 @@ public final class ReaderViewModel {
     private var decodedIndex: PageIndex?
     public var isOffline: Bool { pipeline.isOffline }
 
-    public func pageModel(index: PageIndex) -> ReaderViewModel {
+    private var pairedPage: PageIndex?
+    public func pageModel(index: PageIndex, pairedWith peer: PageIndex? = nil) -> ReaderViewModel {
         let model = ReaderViewModel(document: document, pipeline: pipeline, database: database,
             sessions: sessionProvider, index: index, imageBlocks: imageBlocks)
         model.count = count
+        model.pairedPage = peer
         model.progressModeOverride = progressModeOverride
         return model
     }
@@ -165,7 +167,8 @@ public final class ReaderViewModel {
         self.document = document; self.pipeline = pipeline; self.database = database
         self.sessions = SessionGuard(provider: sessions); self.sessionProvider = sessions; self.index = index
     }
-    public func load(index: PageIndex, retry: Bool = false) async {
+    public func load(index: PageIndex, retry: Bool = false,
+                     onMediaStart: (@MainActor @Sendable () -> Void)? = nil) async {
         let ticket = UUID(); revision = ticket
         self.index = index; decodedIndex = nil; bytes = nil; contentFingerprint = nil; blockedImage = nil; error = nil; parseFailureCode = nil; imageFailureCode = nil; loading = true
         defer { if revision == ticket { loading = false } }
@@ -184,7 +187,8 @@ public final class ReaderViewModel {
                 try await database.saveGallery(summary, scope: document.scope.storage)
             }
             guard index.value < count else { throw AppError.invalidInput }
-            let data = try await pipeline.load(document: document, index: index, bypassCache: retry)
+            let data = try await pipeline.load(document: document, index: index, bypassCache: retry,
+                                               pairedWith: pairedPage, onMediaStart: onMediaStart)
             try await sessions.check(document.scope)
             guard revision == ticket else { return }
             bytes = data
@@ -199,6 +203,7 @@ public final class ReaderViewModel {
     /// Recover a transient response/decode failure once. No retry for cancellation,
     /// session/quota errors or known dimensions outside the decoder's limits.
     public func loadDecoded<Value: Sendable>(index: PageIndex, retry: Bool = false,
+        onMediaStart: (@MainActor @Sendable () -> Void)? = nil,
         perceptualHash: @Sendable (Value) async -> ImagePerceptualHash? = { _ in nil },
         decode: @Sendable (Data) async throws -> Value) async -> Value? {
         let operation = UUID(); displayRevision = operation; recoveringImage = false
@@ -216,7 +221,7 @@ public final class ReaderViewModel {
         }
         for attempt in 0...1 {
             guard !Task.isCancelled, displayRevision == operation else { return nil }
-            await load(index: index, retry: retry || attempt > 0)
+            await load(index: index, retry: retry || attempt > 0, onMediaStart: onMediaStart)
             guard !Task.isCancelled, displayRevision == operation, self.index == index else { return nil }
             if let data = bytes {
                 do {
@@ -407,8 +412,23 @@ public final class ReaderViewModel {
         return match == nil
     }
     public func releaseCompressedBytes() { bytes = nil }
-    public func prefetch(index: PageIndex) async -> Bool {
-        await pipeline.prefetch(document: document, index: index)
+    public func prefetch(index: PageIndex, cachedOnly: Bool = false, prepare: ((Data) async -> Void)? = nil) async -> Bool {
+        if cachedOnly {
+            if let data = try? await pipeline.cachedPrefetchData(document: document, index: index), !Task.isCancelled {
+                await prepare?(data)
+            }
+            return !Task.isCancelled
+        }
+        let result = await pipeline.prefetchData(document: document, index: index)
+        if let data = result.data, !Task.isCancelled { await prepare?(data) }
+        return result.completed
+    }
+
+    /// Only a temporary page model checks a speculative bitmap. The displayed model
+    /// still revalidates the session and current block rules when restoring it.
+    public func validatePrefetched(_ data: Data, at page: PageIndex, hash: ImagePerceptualHash?) async -> Bool {
+        let digest = try? await imageBlocks?.digest(data)
+        return await restoreDecoded(index: page, digest: digest, perceptualHash: hash)
     }
     public func stop() { revision = UUID(); displayRevision = UUID(); bytes = nil; decodedIndex = nil; loading = false; recoveringImage = false }
 }

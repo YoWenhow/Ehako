@@ -4,7 +4,6 @@ import ErosCore
 import ErosServices
 
 struct ArchiveQuoteSheet: View {
-    @State private var pickerPresentation = DownloadPickerPresentation()
     let services: AppContainer
     let request: GalleryRequest
     let summary: GallerySummary
@@ -115,7 +114,7 @@ struct ArchiveQuoteSheet: View {
                 }
             }
             .interactiveDismissDisabled(blocked)
-        }.environment(pickerPresentation)
+        }
         .presentationDetents([.medium])
     }
     private func localState(_ variant: DownloadVariant) -> DownloadJobState? {

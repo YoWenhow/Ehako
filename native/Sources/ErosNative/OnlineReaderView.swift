@@ -210,7 +210,11 @@ struct OnlineReaderView: View {
                 }
             } else { nil }
             defer { hint?.cancel(); if loadingRevision == loadID { showLoading = false } }
-            let decoded = await memory.load(index, using: model, continuous: false, retry: retry > 0)
+            let decoded = await memory.load(index, using: model, continuous: false, retry: retry > 0,
+                                            presentation: presentation) { [weak session = prefetch] in
+                guard loadingRevision == loadID, presentation == prefetchPresentation, selected == index.value else { return }
+                session?.advanceImage(index, to: .transferring, for: presentation)
+            }
             guard !Task.isCancelled, loadingRevision == loadID, presentation == prefetchPresentation, index.value == selected else { return }
             guard let decoded else { autoAdvance.failed(index, presentation: token, error: model.error); return }
             image = memory.isBlocked(model) ? nil : decoded
@@ -368,14 +372,18 @@ struct OnlineReaderView: View {
 
         let reader = model
         prefetch.present(presentation)
-        prefetch.report(viewport, pageCount: reader.count, for: presentation) { [weak reader, weak memory = memory] index in
+        prefetch.report(viewport, pageCount: reader.count, for: presentation,
+                        online: !reader.isOffline) { [weak reader, weak memory = memory] index, work in
             guard UIApplication.shared.applicationState == .active,
                   !PrivacyController.shared.locked, !PrivacyController.shared.busy, let reader else { return false }
             if reader.isOffline {
                 guard let memory else { return false }
                 return await memory.predecodeOffline(index, using: reader, continuous: presentation.layout == .continuous)
             }
-            return await reader.prefetch(index: index)
+            if work == .file { return await reader.prefetch(index: index) }
+            return await reader.prefetch(index: index, cachedOnly: work == .cachedImage) { data in
+                await memory?.predecodeOnline(index, data: data, using: reader)
+            }
         }
     }
 
@@ -445,7 +453,6 @@ struct OnlineReaderView: View {
                     pagingTrack: pagingTrack,
                     onSwipe: swipe,
                     adjacent: adjacentPreview,
-                    showsPreviewProgress: !model.isOffline,
                     onDismiss: leaveReader,
                     onInteraction: { autoAdvance.pause(.manualNavigation); if !voiceOver { controls = false } },
                     blockedLoader: model.index.value == selected && memory.isBlocked(model) ? model : nil,
@@ -465,7 +472,7 @@ struct OnlineReaderView: View {
                     topInset: recoveryTopInset, bottomInset: recoveryBottomInset), onRetry: retryCurrentPage)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if (!doublePage || model.count == 0), image == nil, (model.mode != .vertical && showLoading) || (model.mode == .vertical && model.count == 0) {
-                if let index=try? PageIndex(selected) {
+                if let index = try? PageIndex(selected), model.count == 0 || memory.pager?.turn.inProgress != true {
                     ImageTransferProgressView(
                         owner: .reader(model.document.scope, model.document.reference.key.galleryID, index),
                         loadStartedAt: loadStartedAt
@@ -714,32 +721,37 @@ struct OnlineReaderView: View {
                 prefetchPresentation == presentation && model === reader
         }
         guard isCurrent() else { return nil }
-        var pages: [ReaderAdjacentPreview.Page] = []
-        for index in spread.displayPages {
+        @MainActor func prepare(_ index: PageIndex) async -> ReaderAdjacentPreview.Page? {
             guard isCurrent() else { return nil }
-            let loader = reader.pageModel(index: index)
+            let peer = spread.displayPages.first { $0 != index }
+            let loader = reader.pageModel(index: index, pairedWith: peer)
             let decoded: UIImage?
             if cachedOnly {
                 decoded = await memory.restoreCached(index, using: loader, waitForOfflinePrefetch: true)
-                guard decoded != nil else { return nil }
             } else {
-                decoded = await memory.load(index, using: loader, continuous: false)
-                loader.releaseCompressedBytes()
+                decoded = await memory.loadAdjacent(index, using: loader, presentation: presentation)
             }
             guard isCurrent() else { return nil }
             if let decoded {
-                if !cachedOnly, memory.displayedLoader(at: index.value, continuous: false) == nil {
-                    memory.insert(decoded, loader: loader, index: index.value, continuous: false, displayed: false)
-                }
                 let blocked = memory.isBlocked(loader)
-                pages.append(ReaderAdjacentPreview.Page(image: blocked ? nil : decoded,
-                    ratio: decoded.size.width / max(1, decoded.size.height), message: blocked ? "已屏蔽" : nil))
-            } else {
-                let message = reader.isOffline ? "本页尚未下载或无法读取" : "暂未加载，松手后可重试"
-                pages.append(ReaderAdjacentPreview.Page(image: nil, ratio: 0.67, message: message))
+                return .init(image: blocked ? nil : decoded, ratio: decoded.size.width / max(1, decoded.size.height),
+                             message: blocked ? "已屏蔽" : nil)
             }
+            guard !cachedOnly else { return nil }
+            let message = reader.isOffline ? "本页尚未下载或无法读取" : "暂未加载，松手后可重试"
+            return .init(image: nil, ratio: 0.67, message: message)
         }
-        return ReaderAdjacentPreview(pages: pages)
+        guard let first = spread.displayPages.first else { return nil }
+        if spread.displayPages.count == 1 {
+            guard let page = await prepare(first), isCurrent() else { return nil }
+            return ReaderAdjacentPreview(pages: [page])
+        }
+        // Keep left/right placement independent of which half finishes first.
+        async let left = prepare(first)
+        async let right = prepare(spread.displayPages[1])
+        let pair = await [left, right]
+        guard isCurrent(), pair.contains(where: { $0 != nil }) else { return nil }
+        return ReaderAdjacentPreview(pages: pair.map { $0 ?? .init(image: nil, ratio: 0.67, message: nil) })
     }
     @ViewBuilder private var turnActions: some View {
         let key = presentationKey
@@ -763,6 +775,7 @@ struct OnlineReaderView: View {
     }
 
     private func navigate(to page: Int) {
+        showLoading = false
         image = nil
         retry = 0
         selected = page

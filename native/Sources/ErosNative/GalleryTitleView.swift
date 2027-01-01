@@ -57,6 +57,7 @@ struct GalleryTitleView<Content: View>: View {
 
     @ObservedObject private var preferences = PreferencesStore.shared
     @Environment(\.galleryTitleLookup) private var lookup
+    @Environment(\.galleryCoverSlot) private var coverSlot
     @Environment(\.galleryTitleNetwork) private var network
     @State private var loaded: (request: Request, titles: GallerySourceTitles?)?
 
@@ -69,7 +70,8 @@ struct GalleryTitleView<Content: View>: View {
     var body: some View {
         let request = lookup.map { Request(lookup: ObjectIdentifier($0), scope: scope, reference: summary.reference) }
         let resolved = loaded?.request == request
-        let lookupRequest = loadsMissingTitles && summary.sourceTitles == nil && network != .checking ? request : nil
+        let lookupRequest = loadsMissingTitles && summary.sourceTitles == nil && network != .checking &&
+            coverSlot?.admitsMetadata != false ? request : nil
         let sourceTitles = summary.sourceTitles ?? (resolved ? loaded?.titles : nil)
         let preferred = preferences.value.galleryTitleStyle
         let mayWait = network != .offline && sourceTitles == nil && preferred == .japanese

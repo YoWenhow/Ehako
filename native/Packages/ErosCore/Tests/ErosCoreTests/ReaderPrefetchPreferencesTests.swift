@@ -9,7 +9,7 @@ struct ReaderPrefetchPreferencesTests {
         "tagTranslationDisplay":"both","readerLayout":{"mode":"doublePage","coverAlone":false}
         """
 
-    @Test func olderPreferencesKeepTheirValuesAndDefaultToTwoPages() throws {
+    @Test func olderPreferencesKeepTheirValuesAndDefaultToFivePages() throws {
         let v1 = Data("""
             {"theme":"light","rightToLeft":false,"vertical":true,"cacheMiB":64,"downloadConcurrency":2}
             """.utf8)
@@ -20,7 +20,7 @@ struct ReaderPrefetchPreferencesTests {
         expected.cacheMiB = 64
         expected.downloadConcurrency = 2
         #expect(original == expected)
-        #expect(original.readerPrefetchPages == 2)
+        #expect(original.readerPrefetchPages == 5)
 
         let newer = try decode("{\(build168Fields)}")
         expected.theme = .dark
@@ -31,10 +31,10 @@ struct ReaderPrefetchPreferencesTests {
         expected.tagTranslationDisplay = .both
         expected.readerLayout = ReaderLayoutPreferences(mode: .doublePage, coverAlone: false)
         #expect(newer == expected)
-        #expect(newer.readerPrefetchPages == 2)
+        #expect(newer.readerPrefetchPages == 5)
     }
 
-    @Test(arguments: 0...5) func validCountsRoundTripIncludingZero(_ pages: Int) throws {
+    @Test(arguments: 0...10) func validCountsRoundTripIncludingZero(_ pages: Int) throws {
         var preferences = try decode("{\(build168Fields)}")
         try preferences.setReaderPrefetchPages(pages)
         let data = try JSONEncoder().encode(preferences)
@@ -43,7 +43,7 @@ struct ReaderPrefetchPreferencesTests {
         #expect(restored == preferences)
     }
 
-    @Test(arguments: [-1, 6, Int.min, Int.max]) func rejectedChangesKeepThePreviousChoice(_ invalid: Int) throws {
+    @Test(arguments: [-1, 11, Int.min, Int.max]) func rejectedChangesKeepThePreviousChoice(_ invalid: Int) throws {
         var preferences = try decode("{\(build168Fields),\"readerPrefetchPages\":0}")
         let previous = preferences
         #expect(throws: AppError.invalidInput) {
@@ -52,7 +52,7 @@ struct ReaderPrefetchPreferencesTests {
         #expect(preferences == previous)
     }
 
-    @Test(arguments: ["-1", "6", "1.5", "\"2\"", "true", "null", "[]", "{}"])
+    @Test(arguments: ["-1", "11", "1.5", "\"2\"", "true", "null", "[]", "{}"])
     func rejectsInvalidPersistedCounts(_ literal: String) {
         #expect(throws: (any Error).self) {
             try decode("{\(build168Fields),\"readerPrefetchPages\":\(literal)}")

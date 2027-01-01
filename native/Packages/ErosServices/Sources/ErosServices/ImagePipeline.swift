@@ -65,12 +65,15 @@ public actor ImagePipeline {
     nonisolated var isOffline: Bool { offlineLoad != nil }
     private var pending: [Key: [UUID: Pending]] = [:]
     private var latest: [Key: UUID] = [:]
+    private var failedWrite: (Key, ContinuousClock.Instant)?
     private let displayDownloads: DisplayDownloadActivity?
     private let storageLease: StorageLease?
     private var visibleLoads = 0
     private var prefetchRevision = UUID()
     private var warmingWindow = false
-    private var speculative: PrefetchSubscription?
+    private var speculative: [UUID: PrefetchSubscription] = [:]
+    private var warmingPages: Set<Key> = []
+    private var mediaInFlight: [UUID: Key] = [:]
     public init(resolver: any ImagePageResolver, sessions: any SessionProvider, cacheRoot: URL,
                 local: any LocalReaderFiles = NoLocalReaderFiles(), transport: (any HTTPTransport)? = nil,
                 policy: NetworkPolicy = ImagePipeline.productionPolicy, diskBudget: Int = 256 * 1024 * 1024,
@@ -113,7 +116,9 @@ public actor ImagePipeline {
     public func clearCache(scope: SessionScope) async throws {
         try await sessions.check(scope)
         prefetchRevision = UUID()
-        if let speculative, speculative.key.scope.storage.accountID == scope.storage.accountID { release(speculative) }
+        for subscription in speculative.values where subscription.key.scope.storage.accountID == scope.storage.accountID {
+            release(subscription)
+        }
         for (key, values) in pending where key.scope.storage.accountID == scope.storage.accountID {
             for value in values.values { value.task.cancel() }
             pending.removeValue(forKey: key); latest.removeValue(forKey: key)
@@ -127,66 +132,85 @@ public actor ImagePipeline {
     /// media tickets are owned separately and are not cancelled by this pool.
     public func cancelPendingRequests() {
         prefetchRevision = UUID()
-        if let speculative { release(speculative) }
+        for subscription in speculative.values { release(subscription) }
         for values in pending.values { for work in values.values { work.task.cancel() } }
         pending.removeAll(); latest.removeAll()
     }
-    public func load(document: ReaderDocument, index: PageIndex, bypassCache: Bool = false) async throws -> Data {
+    public func load(document: ReaderDocument, index: PageIndex, bypassCache: Bool = false,
+                     pairedWith peer: PageIndex? = nil,
+                     onMediaStart: (@MainActor @Sendable () -> Void)? = nil) async throws -> Data {
         try Task.checkCancellation()
         prefetchRevision = UUID()
         visibleLoads += 1
         defer { visibleLoads -= 1 }
-        return try await load(document: document, index: index, bypassCache: bypassCache, prefetchAt: nil)
+        return try await load(document: document, index: index, bypassCache: bypassCache,
+                              prefetchAt: nil, pairedWith: peer, onMediaStart: onMediaStart)
     }
 
     /// The caller owns the window's task. A superseded window can be cancelled
     /// without cancelling any visible subscriber to its transfer.
     public func prefetch(document: ReaderDocument, after visiblePages: [Int], pageCount: Int, limit: Int) async {
         let pages = ReaderPrefetchWindow.pages(after: visiblePages, pageCount: pageCount, limit: limit)
-        guard !pages.isEmpty, !warmingWindow, visibleLoads == 0 else { return }
+        guard !pages.isEmpty, !warmingWindow, warmingPages.isEmpty, visibleLoads == 0 else { return }
         let revision = prefetchRevision
         warmingWindow = true
         defer { warmingWindow = false }
         for value in pages {
-            guard let index = try? PageIndex(value), await prefetchPage(document: document, index: index, revision: revision) else { return }
+            guard let index = try? PageIndex(value), await prefetchPage(document: document, index: index, revision: revision).completed else { return }
         }
     }
 
     /// A reader window can retain the current page while its other pages change.
     public func prefetch(document: ReaderDocument, index: PageIndex) async -> Bool {
-        guard !warmingWindow else { return false }
-        warmingWindow = true
-        defer { warmingWindow = false }
+        await prefetchData(document: document, index: index).completed
+    }
+
+    func prefetchData(document: ReaderDocument, index: PageIndex) async -> (completed: Bool, data: Data?) {
+        let key = Key(scope: document.scope, reference: document.reference, index: index)
+        guard !warmingWindow, warmingPages.count < 2, warmingPages.insert(key).inserted else { return (false, nil) }
+        defer { warmingPages.remove(key) }
         return await prefetchPage(document: document, index: index, revision: prefetchRevision)
     }
 
-    private func prefetchPage(document: ReaderDocument, index: PageIndex, revision: UUID) async -> Bool {
-        guard !Task.isCancelled, visibleLoads == 0, prefetchRevision == revision else { return false }
-        do {
-            _ = try await load(document: document, index: index, bypassCache: false, prefetchAt: revision)
-            return true
-        } catch PrefetchUnavailable.downloadOccupied { return true }
-        catch AppError.notFound where offlineLoad != nil { return true }
-        catch { return false }
+    private func canPrefetch(_ document: ReaderDocument, index: PageIndex) -> Bool {
+        if visibleLoads == 0 { return true }
+        guard visibleLoads == 1, mediaInFlight.count == 1, let (id, current) = mediaInFlight.first,
+              pending[current]?[id]?.consumers.contains(where: { speculative[$0] == nil }) == true else { return false }
+        return current.scope == document.scope && current.reference == document.reference &&
+            index.value == current.index.value + 1
     }
 
-    private func load(document: ReaderDocument, index: PageIndex, bypassCache: Bool, prefetchAt revision: UUID?) async throws -> Data {
+    private func prefetchPage(document: ReaderDocument, index: PageIndex, revision: UUID) async
+        -> (completed: Bool, data: Data?) {
+        guard !Task.isCancelled, canPrefetch(document, index: index), prefetchRevision == revision else { return (false, nil) }
+        do {
+            let data = try await load(document: document, index: index, bypassCache: false, prefetchAt: revision)
+            // Foreground joins fence future admissions. A sibling still
+            // subscribed to its own ticket can deliver the bytes it received.
+            guard !Task.isCancelled else { return (false, nil) }
+            return (true, data)
+        } catch PrefetchUnavailable.downloadOccupied { return (true, nil) }
+        catch AppError.notFound where offlineLoad != nil { return (true, nil) }
+        catch { return (false, nil) }
+    }
+
+    private func load(document: ReaderDocument, index: PageIndex, bypassCache: Bool, prefetchAt revision: UUID?,
+                      pairedWith peer: PageIndex? = nil,
+                      onMediaStart: (@MainActor @Sendable () -> Void)? = nil) async throws -> Data {
         try storageLease?.check()
         let isPrefetch = revision != nil
         try await sessions.check(document.scope)
-        if !isPrefetch, let speculative,
-           bypassCache || speculative.key.scope != document.scope ||
-           speculative.key.reference != document.reference || speculative.key.index != index {
-            release(speculative)
+        if !isPrefetch {
+            for subscription in speculative.values where subscription.key.scope != document.scope ||
+                subscription.key.reference != document.reference {
+                release(subscription)
+            }
         }
-        let selected: LocalReaderSelection?
-        if offlineLoad != nil { selected = nil }
-        else if local.pinsSelectionPerDocument { selected = try await document.localSelection(using: local) }
-        else { selected = try await local.selection(reference: document.reference, scope: document.scope.storage) }
+        let selected = try await localSelection(for: document)
         let key = Key(scope: document.scope, reference: document.reference, index: index, localJobID: selected?.jobID)
         try await sessions.check(key.scope)
         try storageLease?.check()
-        if let revision, revision != prefetchRevision || visibleLoads != 0 { throw CancellationError() }
+        if let revision, revision != prefetchRevision || !canPrefetch(document, index: index) { throw CancellationError() }
 
         let consumer = UUID()
         let id: UUID
@@ -205,14 +229,16 @@ public actor ImagePipeline {
                 }
                 guard admitted else { throw PrefetchUnavailable.downloadOccupied }
             }
-            speculative = subscription
+            speculative[consumer] = subscription
         }
         if pending[key]?[id] == nil {
             latest[key] = id
             // Retry creates a new ticket. Existing consumers can finish the old
             // transfer, while the write guard protects the replacement's cache.
             let task = Task(priority: isPrefetch ? .utility : nil) {
-                try await self.fetch(key: key, document: document, local: selected, bypassCache: bypassCache, ticket: id)
+                try await self.fetch(key: key, document: document, local: selected,
+                                     bypassCache: bypassCache, ticket: id, isPrefetch: isPrefetch,
+                                     pairedWith: peer, onMediaStart: onMediaStart)
             }
             pending[key, default: [:]][id] = Pending(id: id, task: task, consumers: [])
         }
@@ -220,7 +246,12 @@ public actor ImagePipeline {
         let work = pending[key]![id]!
         // Join a matching ticket before releasing the speculative consumer so
         // a page becoming visible keeps its in-flight transfer.
-        if !isPrefetch, let speculative { release(speculative) }
+        if !isPrefetch {
+            for subscription in speculative.values where subscription.key.scope == document.scope &&
+                subscription.key.reference == document.reference && subscription.key.index == index {
+                release(subscription)
+            }
+        }
         defer { release(key, id: id, consumer: consumer) }
         return try await withTaskCancellationHandler {
             let data = try await work.task.value
@@ -238,10 +269,7 @@ public actor ImagePipeline {
     }
 
     private func release(_ key: Key, id: UUID, consumer: UUID) {
-        if speculative?.consumer == consumer {
-            displayDownloads?.releasePrefetch(consumer)
-            speculative = nil
-        }
+        if speculative.removeValue(forKey: consumer) != nil { displayDownloads?.releasePrefetch(consumer) }
         guard var work = pending[key]?[id], work.consumers.remove(consumer) != nil else { return }
         if work.consumers.isEmpty { work.task.cancel(); pending[key]?.removeValue(forKey: id) }
         else { pending[key]?[id] = work }
@@ -251,9 +279,9 @@ public actor ImagePipeline {
     }
 
     private func permitsTransfer(_ key: Key, id: UUID) -> Bool {
-        guard let speculative, speculative.key == key, speculative.ticket == id,
-              offlineLoad == nil, let displayDownloads else { return true }
-        return displayDownloads.permitsPrefetch(speculative.consumer)
+        guard offlineLoad == nil, let displayDownloads,
+              let subscription = speculative.values.first(where: { $0.key == key && $0.ticket == id }) else { return true }
+        return displayDownloads.permitsPrefetch(subscription.consumer)
     }
 
     private func checkTransfer(_ key: Key, id: UUID) throws {
@@ -263,7 +291,9 @@ public actor ImagePipeline {
     }
 
     func hasSpeculativeConsumer(document: ReaderDocument, index: PageIndex) -> Bool {
-        speculative?.key.scope == document.scope && speculative?.key.reference == document.reference && speculative?.key.index == index
+        speculative.values.contains {
+            $0.key.scope == document.scope && $0.key.reference == document.reference && $0.key.index == index
+        }
     }
 
     private func read(_ url: URL) throws -> Data? {
@@ -287,7 +317,55 @@ public actor ImagePipeline {
         return HTTPRequest(id: UUID(), scope: resolution.scope, url: image.url, method: .get, headers: ["Accept": "image/*"])
     }
 
-    private func fetch(key: Key, document: ReaderDocument, local: LocalReaderSelection?, bypassCache: Bool, ticket: UUID) async throws -> Data {
+    private func localSelection(for document: ReaderDocument) async throws -> LocalReaderSelection? {
+        guard offlineLoad == nil else { return nil }
+        if local.pinsSelectionPerDocument { return try await document.localSelection(using: local) }
+        return try await local.selection(reference: document.reference, scope: document.scope.storage)
+    }
+
+    /// Promoting a distant file into the bitmap window must not spend another
+    /// image request if the compressed data was dropped or could not be cached.
+    func cachedPrefetchData(document: ReaderDocument, index: PageIndex) async throws -> Data? {
+        try await sessions.check(document.scope)
+        let local = try await localSelection(for: document)
+        let key = Key(scope: document.scope, reference: document.reference, index: index, localJobID: local?.jobID)
+        try Task.checkCancellation()
+        try storageLease?.check()
+        let data = try await cachedData(key: key, local: local)
+        try Task.checkCancellation()
+        try storageLease?.check()
+        return data
+    }
+
+    private func cachedData(key: Key, local: LocalReaderSelection?) async throws -> Data? {
+        if let local {
+            try storageLease?.admit()
+            defer { storageLease?.finish() }
+            let bytes: Data?
+            if let read = local.verifiedBytes {
+                bytes = try await read(key.index)
+            } else if let url = try await local.file(key.index) {
+                bytes = try read(url)
+            } else {
+                bytes = nil
+            }
+            if let data = bytes {
+                try await sessions.check(key.scope)
+                try storageLease?.check()
+                return data
+            }
+        }
+        if let data = try read(cacheURL(key)) {
+            try await sessions.check(key.scope)
+            try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: cacheURL(key).path)
+            return data
+        }
+        return nil
+    }
+
+    private func fetch(key: Key, document: ReaderDocument, local: LocalReaderSelection?, bypassCache: Bool, ticket: UUID,
+                       isPrefetch: Bool, pairedWith peer: PageIndex?,
+                       onMediaStart: (@MainActor @Sendable () -> Void)?) async throws -> Data {
         try await sessions.check(key.scope)
         try checkTransfer(key, id: ticket)
         if let offlineLoad {
@@ -297,31 +375,21 @@ public actor ImagePipeline {
             return bytes
         }
         if !bypassCache {
-            if let local {
-                try storageLease?.admit()
-                defer { storageLease?.finish() }
-                let bytes: Data?
-                if let read = local.verifiedBytes {
-                    bytes = try await read(key.index)
-                } else if let url = try await local.file(key.index) {
-                    bytes = try read(url)
-                } else {
-                    bytes = nil
-                }
-                if let data = bytes {
-                    try await sessions.check(key.scope)
-                    try storageLease?.check()
-                    return data
-                }
-            }
-            if let data = try read(cacheURL(key)) {
-                try await sessions.check(key.scope)
-                try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: cacheURL(key).path)
-                return data
-            }
+            if let data = try await cachedData(key: key, local: local) { return data }
         } else if latest[key] == ticket { try? FileManager.default.removeItem(at: cacheURL(key)) }
         try await sessions.checkNetwork(key.scope)
         try checkTransfer(key, id: ticket)
+        // Only a new foreground network request needs the shared slots.
+        // Scrolling past disk hits and joining an existing transfer use none.
+        if !isPrefetch {
+            for subscription in speculative.values where subscription.key.index != peer {
+                release(subscription)
+            }
+        }
+        if !bypassCache, let failedWrite, failedWrite.0 == key, failedWrite.1.duration(to:.now) < .seconds(60) {
+            self.failedWrite = nil
+            OperationObservation.emit(.cacheRefetch)
+        }
         let page = try await document.page(at: key.index)
         var reason: ImageResolutionReason = bypassCache ? .expiredURL : .initial
         for attempt in 0...1 {
@@ -341,6 +409,19 @@ public actor ImagePipeline {
                 }
                 TransferProgress.shared.begin(id:request.id.uuidString,owner:.reader(key.scope,key.reference.key.galleryID,key.index))
                 defer { TransferProgress.shared.finish(id:request.id.uuidString) }
+                mediaInFlight[ticket] = key
+                // Give the first image a head start on shared links. Fast
+                // responses open the normal window as soon as they are ready.
+                let notification = onMediaStart.map { notify in
+                    Task { @MainActor in
+                        try await Task.sleep(for: .milliseconds(150))
+                        notify()
+                    }
+                }
+                defer {
+                    notification?.cancel()
+                    mediaInFlight[ticket] = nil
+                }
                 let response = try await client.send(request, expecting: .image, retryTransportFailures: false)
                 try await sessions.check(key.scope)
                 guard response.body.count <= Self.maximumBytes else { throw AppError.unsupportedContent }
@@ -383,6 +464,8 @@ public actor ImagePipeline {
             try persistCache(data, at:cacheURL(key))
             try await trimCache()
         } catch is CocoaError {
+            failedWrite = (key,.now)
+            OperationObservation.emit(.cacheFailure)
             AppLog.shared.scheduleOperation(area:"reader", phase:"cacheWrite", outcome:.failed(.init("READER_CACHE_IO")))
         }
         try await sessions.check(key.scope)

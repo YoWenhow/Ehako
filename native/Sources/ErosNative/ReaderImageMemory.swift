@@ -21,6 +21,9 @@ import ErosServices
         if blockedThumbnailPages != thumbnailBlocks.blockedPages { blockedThumbnailPages = thumbnailBlocks.blockedPages }
     }
     let prefetch = ReaderPrefetchSession()
+    @ObservationIgnored weak var pager: ReaderHorizontalPager?
+    @ObservationIgnored private var decodingPrefetch: Set<PageIndex> = []
+    @ObservationIgnored private var adjacent: [PageIndex: Task<UIImage?, Never>] = [:]
     private var revealedDigests: Set<String> = []
     func resetReveals() { revealedDigests.removeAll() }
     func reveal(_ digest: String) {
@@ -59,12 +62,37 @@ import ErosServices
         return entry.image
     }
 
-    func load(_ page: PageIndex, using loader: ReaderViewModel, continuous: Bool, retry: Bool = false) async -> UIImage? {
+    func loadAdjacent(_ page: PageIndex, using loader: ReaderViewModel,
+                      presentation: ReaderPrefetchPresentation) async -> UIImage? {
+        let task = Task {
+            let image = await load(page, using: loader, continuous: false, preview: true, presentation: presentation)
+            loader.releaseCompressedBytes()
+            guard !Task.isCancelled, let image else { return nil as UIImage? }
+            if cached(page.value, continuous: false)?.displayedLoader == nil {
+                insert(image, loader: loader, index: page.value, continuous: false, displayed: false)
+            }
+            return image
+        }
+        adjacent[page]?.cancel()
+        adjacent[page] = task
+        defer { if adjacent[page] == task { adjacent[page] = nil } }
+        return await withTaskCancellationHandler { await task.value } onCancel: { task.cancel() }
+    }
+
+    func load(_ page: PageIndex, using loader: ReaderViewModel, continuous: Bool, retry: Bool = false,
+              preview: Bool = false, presentation: ReaderPrefetchPresentation? = nil,
+              onMediaStart: (@MainActor @Sendable () -> Void)? = nil) async -> UIImage? {
         if retry {
-            if loader.isOffline { prefetch.cancelPrefetch(of: page) }
+            adjacent[page]?.cancel()
+            prefetch.cancelPrefetch(of: page)
             remove(page.value, continuous: continuous)
         } else {
-            if loader.isOffline { await prefetch.waitForPrefetch(of: page) }
+            if !continuous, !preview, let task = adjacent[page] { _ = await task.value }
+            // Join the pipeline as a visible consumer during network IO. Once
+            // bytes have arrived, join the decoder instead of reading disk twice.
+            if loader.isOffline || (!continuous && decodingPrefetch.contains(page)) {
+                await prefetch.waitForPrefetch(of: page)
+            }
             guard !Task.isCancelled else { return nil }
             if let cached = cached(page.value, continuous: continuous) {
                 guard await loader.restoreDecoded(index: page, digest: cached.fingerprint?.digest,
@@ -73,9 +101,12 @@ import ErosServices
                 return cached.image
             }
         }
-        let image = await loader.loadDecoded(index: page, retry: retry,
-            perceptualHash: ReaderImageDecoder.perceptualHash) { data in
-            try await ReaderImageDecoder.decode(data, continuous: continuous)
+        let image = await loader.loadDecoded(index: page, retry: retry, onMediaStart: onMediaStart,
+            perceptualHash: ReaderImageDecoder.perceptualHash) { [prefetch] data in
+            if let presentation, presentation.layout == .single {
+                await prefetch.advanceImage(page, to: .decoding, for: presentation)
+            }
+            return try await ReaderImageDecoder.decode(data, continuous: continuous)
         }
         if let image { await restoreBlockPreview(image, loader: loader) }
         return image
@@ -86,6 +117,22 @@ import ErosServices
               !PrivacyController.shared.profileTransitioning else { return }
         if await loader.restoreBlockedImagePreview(makePreview: { try await ReaderImageDecoder.imageBlockPreview(image) }) {
             ImageBlockCatalog.shared.previewChanged()
+        }
+    }
+
+    func predecodeOnline(_ page: PageIndex, data: Data, using reader: ReaderViewModel) async {
+        guard !Task.isCancelled, cached(page.value, continuous: false) == nil else { return }
+        decodingPrefetch.insert(page)
+        defer { decodingPrefetch.remove(page) }
+        guard let image = try? await ReaderImageDecoder.decode(data, continuous: false) else { return }
+        let loader = reader.pageModel(index: page)
+        guard !Task.isCancelled,
+              await loader.validatePrefetched(data, at: page, hash: ReaderImageDecoder.perceptualHash(image)),
+              !Task.isCancelled, UIApplication.shared.applicationState == .active,
+              !PrivacyController.shared.locked, !PrivacyController.shared.busy,
+              !PrivacyController.shared.profileTransitioning, cached(page.value, continuous: false) == nil else { return }
+        if insert(image, loader: loader, index: page.value, continuous: false, displayed: false) {
+            pager?.bitmapPrepared(for: page)
         }
     }
 
@@ -134,6 +181,8 @@ import ErosServices
         displayRevision &+= 1
     }
     func clear() {
+        for task in adjacent.values { task.cancel() }
+        adjacent.removeAll()
         cache.clear()
         displayRevision &+= 1
     }

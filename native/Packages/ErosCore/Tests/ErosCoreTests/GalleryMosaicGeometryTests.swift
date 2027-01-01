@@ -22,6 +22,17 @@ struct GalleryMosaicGeometryTests {
         #expect(landscape.frames.last == CGRect(x: 630, y: 0, width: 120, height: 216))
     }
 
+    @Test func visibleBandsIncludeTallOutliersAndPartialLastRows() {
+        let grid = GalleryMosaicGeometry(width: 372, columns: 3, style: .grid, itemHeights: Array(repeating: 140, count: 8))
+        #expect(grid.visibleRange(in: 250...342, columns: 3) == 3..<6)
+        #expect(grid.visibleRange(in: 450...680, columns: 3) == 6..<8)
+        #expect(grid.visibleRange(in: 700...800, columns: 3).isEmpty)
+        let flow = GalleryMosaicGeometry(width: 304, columns: 2, style: .waterfall,
+            itemHeights: [680, 100, 100, 100, 100, 100])
+        #expect(flow.visibleRange(in: 450...490, columns: 2) == 0..<6)
+        #expect(flow.visibleRange(in: 150...182, columns: 2) == 0..<4)
+    }
+
     @Test func waterfallPlacesSourceOrderInTheShortestStableColumn() {
         let heights: [CGFloat] = [150, 70, 70, 110, 40, 35]
         let plan = GalleryMosaicGeometry(width: 368, columns: 3, style: .waterfall, itemHeights: heights)
@@ -37,6 +48,25 @@ struct GalleryMosaicGeometryTests {
         let extended = GalleryMosaicGeometry(width: 368, columns: 3, style: .waterfall, itemHeights: heights + [70])
         #expect(Array(extended.frames.prefix(heights.count)) == plan.frames)
         #expect(extended.frames.last == CGRect(x: 0, y: 154, width: 120, height: 70))
+    }
+
+    @Test func lateCorrectionsKeepOriginalColumnsAndNaturalHeight() {
+        let ratios: [CGFloat] = [1, 2, 0.75, 1, 1, 0.75]
+        let heights = ratios.map { 120 / $0 }
+        let original = GalleryMosaicGeometry(width: 368, columns: 3, style: .waterfall, itemHeights: heights)
+        var corrected = heights
+        for i in [1, 4, 0, 2] {
+            corrected[i] = CGFloat(180 - i * 20)
+            let plan = GalleryMosaicGeometry(width: 368, columns: 3, style: .waterfall,
+                itemHeights: corrected, placementRatios: ratios)
+            #expect(plan.frames.map(\.minX) == original.frames.map(\.minX))
+            #expect(plan.frames.map(\.height) == corrected)
+            for frame in plan.frames {
+                let above = plan.frames.filter { $0.minX == frame.minX && $0.minY < frame.minY }.last
+                #expect(frame.minY == above.map { $0.maxY + 4 } ?? 0)
+            }
+            #expect(plan.height == plan.frames.map(\.maxY).max())
+        }
     }
 
     @Test func imageFitPreservesAllEdgesForSquarePortraitLandscapeAndVeryTallCovers() throws {

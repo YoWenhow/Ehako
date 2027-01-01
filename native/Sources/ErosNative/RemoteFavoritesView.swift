@@ -75,7 +75,7 @@ struct RemoteFavoritesView: View {
         let batch = isCurrent ? model.pageEntrance : nil
         let entranceKeys = Set(batch?.items ?? []).subtracting(hidden)
         let rowStatuses = galleryDownloads.rowStatuses(scope: model.scope)
-        GalleryCollectionList(source: selection, didAppear: {
+        GalleryCollectionList(source: selection, paginated: true, didAppear: {
             pageEntrancePlayer.discard(model.pageEntrance)
             guard refreshAfterChild else { return }
             refreshAfterChild = false
@@ -86,14 +86,14 @@ struct RemoteFavoritesView: View {
                 GalleryDownloadStatusUnavailable(retry: galleryDownloads.retry).background(NativeMainScrollAnchor())
             }
             if case let .mosaic(style, columns) = presentation, !visibleItems.isEmpty {
-                GalleryMosaicLayout(style: style, columns: columns) {
-                    ForEach(visibleItems, id: \.reference.key) { item in
+                GalleryMosaicLayout(style: style, columns: columns, items: visibleItems, scope: model.scope, viewport: viewport) { range in
+                    ForEach(visibleItems[range], id: \.reference.key) { item in
                         let source = DetailTransitionSource(item: .gallery(item.reference.key), namespace: detailNamespace)
                         GalleryMosaicTile(summary: item, scope: model.scope, previews: previews, style: style,
                             source: source, downloadStatus: rowStatuses[item.reference.key.galleryID],
                             openDetail: { showDetail(item, source: source, viewport: viewport, presentation: presentation) }) {}
                         .pageEntrance(batch?.cue(for: item.reference.key, visible: entranceKeys), player: pageEntrancePlayer)
-                        .background(GalleryFeedScrollAnchor(viewport: viewport, key: item.reference.key, presentation: presentation))
+                        .modifier(GalleryFeedScrollAnchor(viewport: viewport, key: item.reference.key, presentation: presentation))
                     }
                 }
                 .background(NativeMainScrollAnchor())
@@ -111,7 +111,7 @@ struct RemoteFavoritesView: View {
                             .modifier(GalleryListRowStyle(showsSeparator: item.reference.key != visibleItems.last?.reference.key))
                     }.buttonStyle(.plain).galleryDownloadAccessibility(status).background(NativeMainScrollAnchor())
                     .pageEntrance(batch?.cue(for: item.reference.key, visible: entranceKeys), player: pageEntrancePlayer)
-                    .background(GalleryFeedScrollAnchor(viewport: viewport, key: item.reference.key, presentation: .list))
+                    .modifier(GalleryFeedScrollAnchor(viewport: viewport, key: item.reference.key, presentation: .list))
                     .id(item.reference.key)
                     .listRowInsets(EdgeInsets(top: 4, leading: 12, bottom: 4, trailing: 12))
                     .listRowSeparator(.hidden).listRowBackground(Color.clear)
@@ -120,7 +120,7 @@ struct RemoteFavoritesView: View {
             if isCurrent, error != nil || page.pages > 0 && (!items.isEmpty || model.next != nil) {
                 paginationFooter(page: page, lastPageHidden: lastPageHidden)
                     .background(NativeMainScrollAnchor())
-                    .listRowSeparator(.hidden).listRowBackground(Color.clear)
+                    .galleryPaginationFooter(in: presentation)
             }
         }
         .ignoresSafeArea(.keyboard, edges: .bottom)
@@ -143,7 +143,8 @@ struct RemoteFavoritesView: View {
             scheduleNextPage(page, selection: selection)
         }
         .onScrollPhaseChange { _, phase in
-            guard isCurrent, !initialLoading, phase == .tracking || phase == .interacting else { return }
+            guard isCurrent, !initialLoading, phase == .tracking || phase == .interacting ||
+                  (phase == .decelerating && scrolledQuery != page.query) else { return }
             scrolledQuery = page.query
             scheduleNextPage(page, selection: selection)
         }

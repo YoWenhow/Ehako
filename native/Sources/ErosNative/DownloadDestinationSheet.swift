@@ -4,7 +4,6 @@ import ErosServices
 import ErosPersistence
 
 struct DownloadDestinationSheet: View {
-    @State private var pickerPresentation = DownloadPickerPresentation()
     @Environment(\.dismiss) private var dismiss
     @State private var details: [DownloadDetailRoute] = []
     @State private var reader: ReaderPresentation?
@@ -29,11 +28,11 @@ struct DownloadDestinationSheet: View {
         NavigationStack(path: $details) {
             Form {
                 Section("图片版本") {
-                    DownloadSheetPicker(title: "下载版本", selection: model.variant, options: [
-                        .init(id: .display, title: "普通图", symbol: "photo"),
-                        .init(id: .original, title: "原图", symbol: "photo.badge.arrow.down")
-                    ]) { value in
+                    Picker("下载版本", selection: Binding(get: { model.variant }, set: { value in
                         Task { await model.selectVariant(value) }
+                    })) {
+                        Label("普通图", systemImage: "photo").tag(DownloadVariant.display)
+                        Label("原图", systemImage: "photo.badge.arrow.down").tag(DownloadVariant.original)
                     }
                     .disabled(model.busy)
                     .background(NativeMainScrollAnchor())
@@ -115,7 +114,6 @@ struct DownloadDestinationSheet: View {
             }
         }
         .downloadReaderCover($reader, coordinator: coordinator, database: database, sessions: sessions, scope: scope)
-        .environment(pickerPresentation)
         .presentationDetents([.medium])
         .presentationDragIndicator(.visible)
     }
@@ -212,13 +210,9 @@ struct DownloadDestinationFields: View {
     var body: some View {
         Section(folderSectionTitle) {
             if model.loaded {
-                if downloadSheet {
-                    DownloadSheetPicker(title: "选择文件夹", selection: model.selectedFolderID,
-                                        options: folderOptions, select: model.select)
-                        .disabled(model.busy)
-                    if model.selectedFolderMissing { Text("所选文件夹已删除，请重新选择").foregroundStyle(.red) }
-                } else {
-                    folderPicker
+                folderPicker
+                if downloadSheet && model.selectedFolderMissing {
+                    Text("所选文件夹已删除，请重新选择").foregroundStyle(.red)
                 }
             }
             if !archive {
@@ -236,18 +230,14 @@ struct DownloadDestinationFields: View {
         if let error=model.error { Text(error).foregroundStyle(.red) }
         if let message=model.message, !downloadSheet || !message.hasPrefix("已创建并选中") { Text(message).foregroundStyle(.secondary) }
     }
-    private var folderOptions: [DownloadSheetPicker<DownloadFolderID?>.Option] {
-        var options = [DownloadSheetPicker<DownloadFolderID?>.Option(id: nil, title: "未分组", symbol: "tray")]
-        options += model.folders.map { .init(id: $0.id, title: $0.displayName.value, symbol: "folder") }
-        if model.selectedFolderMissing, let id = model.selectedFolderID {
-            options.append(.init(id: id, title: "所选文件夹已删除", symbol: "exclamationmark.triangle"))
-        }
-        return options
-    }
     private var folderPicker: some View {
         Picker("选择文件夹", selection: Binding(get: { model.selectedFolderID }, set: model.select)) {
-            ForEach(folderOptions) { item in
-                Label(item.title, systemImage: item.symbol).tag(item.id)
+            Label("未分组", systemImage: "tray").tag(nil as DownloadFolderID?)
+            ForEach(model.folders, id: \.id) { folder in
+                Label(folder.displayName.value, systemImage: "folder").tag(Optional(folder.id))
+            }
+            if model.selectedFolderMissing, let id = model.selectedFolderID {
+                Label("所选文件夹已删除", systemImage: "exclamationmark.triangle").tag(Optional(id))
             }
         }.disabled(model.busy)
     }

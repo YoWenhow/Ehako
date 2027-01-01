@@ -9,6 +9,7 @@ public actor LiveFavoritesRepository: RemoteFavoritesRepository {
     private let builder: EndpointBuilder
     private let parser: FavoritesParser
     private struct Key: Hashable { let storage: StorageScope; let galleryID: GalleryID }
+    private var lastHomepageQuery: UUID?
     private var pending: Set<Key> = []
     private var unconfirmed: Set<Key> = []
     private let storageLease: StorageLease?
@@ -30,6 +31,10 @@ public actor LiveFavoritesRepository: RemoteFavoritesRepository {
     }
     private func response(_ request: FavoritesListRequest) async throws -> HTTPResponse {
         try await check(request.context.scope)
+        if request.groupID == nil, request.titleQuery == nil, request.cursor == nil {
+            OperationObservation.emit(.firstPageRead(repeated:lastHomepageQuery == request.context.queryID))
+            lastHomepageQuery = request.context.queryID
+        }
         let response: HTTPResponse
         do { response = try await client.send(builder.favorites(request), expecting: .html) }
         catch { try await check(request.context.scope); throw error }

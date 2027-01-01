@@ -79,6 +79,7 @@ enum GalleryFeedPresentation: Equatable {
     private struct Marker {
         weak var view: UIView?
         let presentation: GalleryFeedPresentation
+        let cover: GalleryCoverSlot
     }
     private struct Restore {
         let key: GalleryKey
@@ -102,6 +103,8 @@ enum GalleryFeedPresentation: Equatable {
     }
 
     private var markers: [GalleryKey: Marker] = [:]
+    let mosaic = GalleryMosaicWindow()
+    var placementRatios: [PreviewBitmapKey: CGFloat] = [:]
     private var beforeSearch: Restore?
     func searchChanged(active: Bool, in presentation: GalleryFeedPresentation) {
         if active {
@@ -121,7 +124,12 @@ enum GalleryFeedPresentation: Equatable {
     private var settledReturnSamples = 0
 
     func clear() {
-        markers = [:]
+        // A synchronous page can mount the new cells before onChange clears
+        // the old search position. Keep their live markers.
+        markers = markers.filter { $0.value.view?.window != nil }
+        lastOffset = 0
+        movingDown = true
+        scheduleCovers()
         beforeSearch = nil
         discardRestore()
     }
@@ -235,8 +243,58 @@ enum GalleryFeedPresentation: Equatable {
         return restore.key
     }
 
-    func register(_ view: UIView, key: GalleryKey, presentation: GalleryFeedPresentation) {
-        markers[key] = Marker(view: view, presentation: presentation)
+    private let covers = GalleryCoverQueue()
+    private var scheduled = false
+    private var lastOffset: CGFloat = 0
+    private var movingDown = true
+
+    // The library hosts its whole mosaic in one UITableView cell. SwiftUI's
+    // scroll coordinate space doesn't cross that hosting boundary.
+    func scheduleCovers() {
+        guard !scheduled else { return }
+        scheduled = true
+        DispatchQueue.main.async { [weak self] in self?.updateCovers() }
+    }
+
+    private func updateCovers() {
+        scheduled = false
+        markers = markers.filter { $0.value.view != nil }
+        guard let view = markers.values.lazy.compactMap({ $0.view }).first(where: { $0.window != nil }),
+              let scroll = scrollView(containing: view) else { return }
+        let bounds = scroll.bounds.inset(by: scroll.adjustedContentInset)
+        if scroll.contentOffset.y + scroll.adjustedContentInset.top <= 1 {
+            movingDown = true
+        } else if lastOffset != scroll.contentOffset.y {
+            movingDown = scroll.contentOffset.y > lastOffset
+        }
+        lastOffset = scroll.contentOffset.y
+        if bounds.height > 0, case let .mosaic(_, columns) = mosaic.presentation,
+           let (key, marker) = markers.first(where: { $0.value.presentation == mosaic.presentation && $0.value.view?.window != nil }),
+           let tile = marker.view, keyToRestore(in: mosaic.presentation) == nil {
+            let distance = tile.convert(tile.bounds, to: scroll).minY - bounds.minY
+            mosaic.update(anchor: key, distance: distance, height: bounds.height, columns: columns)
+        }
+        var ahead = bounds
+        if !movingDown { ahead.origin.y -= 440 }
+        ahead.size.height += 440
+        for marker in markers.values {
+            guard let view = marker.view else { continue }
+            let frame = view.convert(view.bounds, to: scroll)
+            let slot = marker.cover
+            slot.queue = covers
+            slot.visible = view.window != nil && bounds.intersects(frame)
+            slot.near = view.window != nil && ahead.intersects(frame)
+            // Cover requests can follow the gesture. A metadata response may
+            // replace the entire filtered list, so skip rows just passing by.
+            if !slot.visible { slot.admitsMetadata = false }
+            else if !scroll.isDragging && !scroll.isDecelerating { slot.admitsMetadata = true }
+            slot.order = (slot.visible ? 0 : 1, slot.visible || movingDown ? frame.minY : -frame.maxY, frame.minX)
+        }
+    }
+
+    func register(_ view: UIView, key: GalleryKey, presentation: GalleryFeedPresentation, cover: GalleryCoverSlot) {
+        markers[key] = Marker(view: view, presentation: presentation, cover: cover)
+        scheduleCovers()
         guard keyToRestore(in: presentation) == key, view.window != nil else { return }
         // Hosting cells can report their marker during UIKit layout. Apply
         // the anchor when that layout is complete to avoid mutating it recursively.
@@ -256,6 +314,7 @@ enum GalleryFeedPresentation: Equatable {
         let offset = frame.minY + frame.height * restore.fraction - scroll.adjustedContentInset.top
         self.restore = nil
         scroll.setContentOffset(CGPoint(x: scroll.contentOffset.x, y: min(bottom, max(top, offset))), animated: false)
+        scheduleCovers()
         return true
     }
 
@@ -274,7 +333,34 @@ enum GalleryFeedPresentation: Equatable {
     }
 }
 
-struct GalleryFeedScrollAnchor: UIViewRepresentable {
+extension EnvironmentValues {
+    @Entry var galleryCoverSlot: GalleryCoverSlot?
+}
+
+@MainActor @Observable final class GalleryCoverSlot {
+    struct Measurement: Equatable { let url: URL; let size: PixelSize }
+    var measured: Measurement?
+    var visible = false
+    var near = false
+    var admitsMetadata = false
+    @ObservationIgnored var order: (Int, CGFloat, CGFloat) = (0, 0, 0)
+    @ObservationIgnored var queue: GalleryCoverQueue?
+}
+
+struct GalleryFeedScrollAnchor: ViewModifier {
+    let viewport: GalleryFeedViewport
+    let key: GalleryKey
+    let presentation: GalleryFeedPresentation
+    @State private var slot = GalleryCoverSlot()
+
+    func body(content: Content) -> some View {
+        content.environment(\.galleryCoverSlot, slot)
+            .background(GalleryFeedMarker(cover: slot, viewport: viewport, key: key, presentation: presentation))
+    }
+}
+
+private struct GalleryFeedMarker: UIViewRepresentable {
+    let cover: GalleryCoverSlot
     let viewport: GalleryFeedViewport
     let key: GalleryKey
     let presentation: GalleryFeedPresentation
@@ -288,7 +374,7 @@ struct GalleryFeedScrollAnchor: UIViewRepresentable {
 
     func updateUIView(_ view: MarkerView, context: Context) {
         view.register = { [weak viewport] marker in
-            viewport?.register(marker, key: key, presentation: presentation)
+            viewport?.register(marker, key: key, presentation: presentation, cover: cover)
         }
         view.resolve()
     }
@@ -307,7 +393,9 @@ struct GalleryFeedScrollAnchor: UIViewRepresentable {
         }
 
         func resolve() {
-            guard bounds.height > 0, superview != nil else { return }
+            // A retiring cell can detach after its replacement registered the
+            // same key. It must not overwrite the live scroll anchor on exit.
+            guard window != nil, bounds.height > 0, superview != nil else { return }
             register?(self)
         }
     }
@@ -465,15 +553,8 @@ private struct LibraryFeedHostedRow: View {
               viewIfLoaded?.window != nil else { return }
         if let current = owner.transitionCoordinator, current !== completing { return }
         if !saved.restorationRequested {
-            let needsTitleScrollUpdate = table.contentInset.top < saved.contentInset.top - 0.5
             navigationViewport?.restorationRequested = true
-            UIView.performWithoutAnimation {
-                maintainNavigationViewport()
-                if needsTitleScrollUpdate {
-                    refreshRestoredTitle(in: owner.navigationController?.navigationBar)
-                    maintainNavigationViewport()
-                }
-            }
+            UIView.performWithoutAnimation { maintainNavigationViewport() }
         }
         scheduleNavigationViewportRestoration()
     }
@@ -499,28 +580,6 @@ private struct LibraryFeedHostedRow: View {
                 "y": self.table.contentOffset.y])
             #endif
         }
-    }
-    private func refreshRestoredTitle(in bar: UINavigationBar?) {
-        guard let bar, !table.isTracking, !table.isDragging else { return }
-        let offset = table.contentOffset
-        let step = 1 / max(1, table.traitCollection.displayScale)
-        let inset = table.adjustedContentInset
-        let lower = -inset.top
-        let upper = max(lower, table.contentSize.height - table.bounds.height + inset.bottom)
-        let nearbyY = offset.y + step <= upper ? offset.y + step : offset.y - step
-        guard nearbyY >= lower, nearbyY <= upper else { return }
-        // Reevaluate the title before waiting for UIKit's inset to settle.
-        // Restore the exact offset before this layout pass can be displayed.
-        updatingNavigationViewport = true
-        defer { updatingNavigationViewport = false }
-        table.setContentOffset(CGPoint(x: offset.x, y: nearbyY), animated: false)
-        bar.layoutIfNeeded()
-        table.setContentOffset(offset, animated: false)
-        bar.setNeedsLayout()
-        bar.layoutIfNeeded()
-        #if DEBUG
-        NativeUITrace.shared.event("library.viewport.refreshTitle", ["y": table.contentOffset.y])
-        #endif
     }
 
     private func automaticInsetsMatch(_ saved: NavigationViewport) -> Bool {
@@ -645,10 +704,12 @@ private struct LibraryFeedHostedRow: View {
             left: table.adjustedContentInset.left - table.contentInset.left,
             bottom: table.adjustedContentInset.bottom - table.contentInset.bottom,
             right: table.adjustedContentInset.right - table.contentInset.right)
-        // Hold the visual inset during Zoom. Once back, restore the base
-        // inset before waiting for UIKit to settle the large title.
+        // UIKit can briefly propose the expanded title inset during Zoom.
+        // A negative compensation would report the table as scrolled to its
+        // top and keep that title expanded until the return animation ends.
+        // Hold the row offset and only compensate for missing space.
         let needed = saved.restorationRequested ? saved.contentInset : UIEdgeInsets(
-            top: saved.adjustedInset.top - automatic.top,
+            top: max(saved.contentInset.top, saved.adjustedInset.top - automatic.top),
             left: saved.adjustedInset.left - automatic.left,
             bottom: saved.adjustedInset.bottom - automatic.bottom,
             right: saved.adjustedInset.right - automatic.right)
@@ -694,7 +755,19 @@ private struct LibraryFeedHostedRow: View {
             previewKeys = galleryKeys(rows)
             return true
         }
-        guard let previewContext else { return true }
+        // Appending below a rubber-banding table moves its spring target.
+        // Keep the request running, but let the native bounce finish against
+        // the old end before applying the latest rows.
+        if case let .footer(previous)? = rowSnapshot[.footer]?.value,
+           feed.pagesLoaded > previous.pages, table.isDragging || table.isDecelerating,
+           table.bounds.maxY - table.adjustedContentInset.bottom > table.contentSize.height {
+            pendingReplacement = true
+            return false
+        }
+        guard let previewContext else {
+            pendingReplacement = false
+            return true
+        }
         if previewContext == feed.context, feed.pagesLoaded == 1 {
             guard isAvailable, navigationViewport == nil, pendingRuleReadback == nil,
                   !table.isTracking, !table.isDragging, !table.isDecelerating, !table.isScrollAnimating,
@@ -715,10 +788,16 @@ private struct LibraryFeedHostedRow: View {
     }
 
     func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
-        if !decelerate { retryReplacement() }
+        if !decelerate {
+            input?.galleryViewport.scheduleCovers()
+            retryReplacement()
+        }
     }
 
-    func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) { retryReplacement() }
+    func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
+        input?.galleryViewport.scheduleCovers()
+        retryReplacement()
+    }
 
     private func applyRows(_ observed: [LibraryFeedRow]? = nil) {
         guard cycle.phase == .idle, returningControl == nil, !control.isRefreshing,
@@ -942,7 +1021,12 @@ private struct LibraryFeedHostedRow: View {
         return scrollView.contentOffset.y > restingTopY && visibleBottom >= scrollView.contentSize.height - 600
     }
 
+    private var coverOffset: CGFloat = -.infinity
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
+        if abs(scrollView.contentOffset.y - coverOffset) >= 44 {
+            coverOffset = scrollView.contentOffset.y
+            input?.galleryViewport.scheduleCovers()
+        }
         maintainNavigationViewport()
         let next = isNearEnd(scrollView)
         guard next != nearEnd else { return }

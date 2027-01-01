@@ -523,6 +523,25 @@ struct NativeTabShell: View {
         return online.state?.scope
     }
 
+    private var diagnosticActivity: some View {
+        Color.clear.frame(width:0,height:0)
+        .onChange(of: DiagnosticGate(phase:scenePhase,locked:privacy.locked || privacy.profileTransitioning || profiles.busy,
+            allowed:!online.localOnly && online.canRequestNetwork), initial:true) { _, gate in
+            if gate.phase != .active || gate.locked { navigation.arrivalTrace.cancel() }
+            gate.apply()
+        }
+        .onChange(of: online.state?.scope) { previous, _ in
+            if previous != nil { TraceInbox.shared.boundary(.reset) }
+        }
+        .onChange(of: selectedTab) { _, index in
+            TraceInbox.shared.event(.tab(index),.tabChanged)
+        }
+        .onChange(of: readingPage) { _, reading in TraceInbox.shared.event(.reader,reading ? .open : .close) }
+        .onChange(of: rootSearchSheet != nil) { _, shown in TraceInbox.shared.event(.sheet,shown ? .open : .close) }
+        .onChange(of: online.state?.permitsNetwork) { old, new in
+            if old == true, new == false { TraceInbox.shared.boundary(.reset) }
+        }
+    }
 
     private var activeTabContent: some View {
         activatedStorageScreen
@@ -532,6 +551,7 @@ struct NativeTabShell: View {
                 .padding(.bottom, 64)
                 .allowsHitTesting(false)
         }
+        .background { diagnosticActivity }
         .onChange(of: thumbnailBlockScope, initial: true) { _, scope in
             ThumbnailImageBlockActions.shared.use(scope)
         }

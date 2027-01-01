@@ -103,9 +103,9 @@ public struct GalleryHeaderRating: Equatable, Sendable {
                 let source = GalleryDetailReadSource(request: request, repository: repository)
                 let read: RoutedGalleryDetail
                 if let router {
-                    read = try await router.load(source, policy: policy)
+                    read = try await router.load(source, policy: policy, queryID: requested.queryID)
                 } else {
-                    read = RoutedGalleryDetail(read: try await repository.readDetail(request: request, policy: policy), source: source)
+                    read = try await source.fetch(policy: policy, queryID: requested.queryID)
                 }
                 let value = read.detail
                 try Task.checkCancellation()
@@ -114,7 +114,7 @@ public struct GalleryHeaderRating: Equatable, Sendable {
                 let metadata = try DownloadLibraryMetadata.from(detail: value, fetchedAt: read.read.fromCache ? read.read.capturedAt : now())
                 let replacement: PagedResult<GalleryThumbnail>? = if keepingSnapshot {
                     try await readThumbnails(source: read.source, queryID: requested.queryID,
-                        pageCount: value.summary.pageCount, cursor: nil, policy: policy)
+                        pageCount: value.summary.pageCount, cursor: nil, policy: policy, first: read.first)
                 } else {
                     nil
                 }
@@ -145,7 +145,7 @@ public struct GalleryHeaderRating: Equatable, Sendable {
                     catch { if revision == ticket { metadataSaveFailed = true } }
                 }
                 if !keepingSnapshot, revision == ticket, !Task.isCancelled {
-                    await fetch(source: read.source, queryID: requested.queryID, cursor: nil, ticket: ticket, entrance: initialPreviewReference != reference)
+                    await fetch(source: read.source, queryID: requested.queryID, cursor: nil, ticket: ticket, entrance: initialPreviewReference != reference, first: read.first)
                 }
             } catch is CancellationError {} catch AppError.cancelled {} catch {
                 guard revision == ticket, !Task.isCancelled, acceptsRead(startedAt: startedAt) else { return }
@@ -177,12 +177,12 @@ public struct GalleryHeaderRating: Equatable, Sendable {
         await withTaskCancellationHandler { await task.value } onCancel: { task.cancel() }
     }
     private func fetch(source: GalleryDetailReadSource, queryID: UUID, cursor: PageCursor?, ticket: UUID,
-                       entrance: Bool) async {
+                       entrance: Bool, first: RoutedGalleryDetail.FirstPage? = nil) async {
         thumbnailError = nil
         do {
             if let cursor, consumed.contains(cursor.opaque.value) { throw AppError.parseMismatch }
             let result = try await readThumbnails(source: source, queryID: queryID,
-                pageCount: detail?.summary.pageCount, cursor: cursor)
+                pageCount: detail?.summary.pageCount, cursor: cursor, first: first)
             guard revision == ticket else { return }
             let previous = entrance ? Set(thumbnails.map(\.page.index.value)) : []
             applyThumbnails(result, cursor: cursor)
@@ -197,11 +197,17 @@ public struct GalleryHeaderRating: Equatable, Sendable {
     }
 
     private func readThumbnails(source: GalleryDetailReadSource, queryID: UUID,
-                                pageCount: NonnegativeCount?, cursor: PageCursor?, policy: PageReadPolicy = .preferCache) async throws -> PagedResult<GalleryThumbnail> {
+                                pageCount: NonnegativeCount?, cursor: PageCursor?, policy: PageReadPolicy = .preferCache,
+                                first: RoutedGalleryDetail.FirstPage? = nil) async throws -> PagedResult<GalleryThumbnail> {
         let reference = source.request.reference
         let requested = RequestContext(scope: source.request.scope, queryID: queryID)
         let request = try ReaderPagesRequest(reference: reference, context: requested, cursor: cursor)
-        let result = try await source.repository.readThumbnails(request: request, policy: policy)
+        let result: PagedResult<GalleryThumbnail>
+        if let first, cursor == nil {
+            result = try first.get()
+        } else {
+            result = try await source.repository.readThumbnails(request: request, policy: policy)
+        }
         try Task.checkCancellation()
         try result.validate(current: requested)
         guard result.items.allSatisfy({ item in

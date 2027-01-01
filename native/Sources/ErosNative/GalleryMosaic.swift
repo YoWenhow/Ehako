@@ -1,11 +1,111 @@
 import SwiftUI
 import UIKit
+import os
 import ErosCore
 import ErosServices
 
-struct GalleryMosaicLayout: Layout {
+/// Layout keeps the full scroll extent, while only nearby tiles own SwiftUI views,
+/// gestures and image subscriptions. Measurements survive leaving the visible band.
+@MainActor @Observable final class GalleryMosaicWindow {
+    struct Measurements {
+        var width: CGFloat = 0
+        var heights: [Int: CGFloat] = [:]
+        var plan: GalleryMosaicGeometry?
+    }
+
+    // SwiftUI's Layout is Sendable. Never call a subview while holding this lock.
+    @ObservationIgnored var measurements = OSAllocatedUnfairLock(initialState: Measurements())
+    @ObservationIgnored var indices: [GalleryKey: Int] = [:]
+    @ObservationIgnored var keys: [GalleryKey] = []
+    @ObservationIgnored var presentation: GalleryFeedPresentation = .list
+    private(set) var range = 0..<0
+
+    func update(anchor: GalleryKey, distance: CGFloat, height: CGFloat, columns: Int) {
+        guard let plan = measurements.withLock({ $0.plan }), let index = indices[anchor],
+              plan.frames.indices.contains(index) else { return }
+        let top = plan.frames[index].minY - distance
+        let bottom = top + height
+        let needed = plan.visibleRange(in: (top - 480)...(bottom + 480), columns: columns)
+        guard !needed.isEmpty, !range.contains(needed.lowerBound) || !range.contains(needed.upperBound - 1) else { return }
+        range = plan.visibleRange(in: (top - 1050)...(bottom + 1050), columns: columns)
+    }
+}
+
+struct GalleryMosaicLayout<Content: View>: View {
+    let viewport: GalleryFeedViewport
+    private let cells: GalleryMosaicCells
+    private let keys: [GalleryKey]
+    private let content: (Range<Int>) -> Content
+
+    init(style: GalleryMosaicStyle, columns: Int, items: [GallerySummary], scope: SessionScope,
+         viewport: GalleryFeedViewport, @ViewBuilder content: @escaping (Range<Int>) -> Content) {
+        self.viewport = viewport
+        self.content = content
+        keys = items.map(\.reference.key)
+        cells = GalleryMosaicCells(style: style, columns: columns, items: items, scope: scope,
+                                   viewport: viewport, keys: keys)
+    }
+
+    var body: some View {
+        let range = mountedRange(viewport.mosaic, keys: keys, presentation: .mosaic(cells.style, columns: cells.columns))
+        var layout = cells
+        layout.range = range
+        return layout { content(range) }
+    }
+
+    private func mountedRange(_ window: GalleryMosaicWindow, keys: [GalleryKey],
+                              presentation: GalleryFeedPresentation) -> Range<Int> {
+        let columns = cells.columns
+        let current = window.range.clamped(to: keys.indices)
+        if let restore = viewport.keyToRestore(in: presentation), let index = keys.firstIndex(of: restore) {
+            return max(0, index - 10 * columns)..<min(keys.count, index + 12 * columns)
+        }
+        if !current.isEmpty { return current }
+        return 0..<min(keys.count, 10 * columns)
+    }
+}
+
+private struct GalleryMosaicCells: Layout {
     let style: GalleryMosaicStyle
     let columns: Int
+    var range = 0..<0
+    let ratios: [CGFloat]
+    let placementRatios: [CGFloat]?
+    let measurements: OSAllocatedUnfairLock<GalleryMosaicWindow.Measurements>
+
+    @MainActor init(style: GalleryMosaicStyle, columns: Int, items: [GallerySummary],
+                    scope: SessionScope, viewport: GalleryFeedViewport, keys: [GalleryKey]) {
+        self.style = style
+        self.columns = columns
+        let presentation = GalleryFeedPresentation.mosaic(style, columns: columns)
+        let window = viewport.mosaic
+        if window.keys != keys || window.presentation != presentation {
+            window.keys = keys
+            window.presentation = presentation
+            window.measurements = OSAllocatedUnfairLock(initialState: GalleryMosaicWindow.Measurements())
+            window.indices = Dictionary(keys.enumerated().map { ($1, $0) }, uniquingKeysWith: { first, _ in first })
+        }
+        measurements = window.measurements
+        guard style == .waterfall else {
+            placementRatios = nil
+            ratios = Array(repeating: GalleryMosaicGeometry.placeholderAspectRatio, count: items.count)
+            return
+        }
+        var current: [PreviewBitmapKey: CGFloat] = [:]
+        var initial: [CGFloat] = []
+        ratios = items.map { item in
+            let key = PreviewBitmapKey(url: item.coverURL, scope: scope, size: nil, offset: nil, imagePageURL: nil)
+            let ratio = GalleryMosaicGeometry.coverAspectRatio(
+                GalleryMosaicCoverSizes.shared.sizes.value(for: key) ?? item.coverSize,
+                style: style, isTaggedWebtoon: item.knownWebtoon == true)
+            let placement = viewport.placementRatios[key] ?? ratio
+            current[key] = placement
+            initial.append(placement)
+            return ratio
+        }
+        placementRatios = initial
+        viewport.placementRatios = current
+    }
 
     struct Cache {
         var width: CGFloat = 0
@@ -17,8 +117,17 @@ struct GalleryMosaicLayout: Layout {
     private func plan(width: CGFloat, subviews: Subviews) -> GalleryMosaicGeometry {
         let columnWidth = GalleryMosaicGeometry.columnWidth(in: width, columns: columns, style: style)
         let proposedItem = ProposedViewSize(width: columnWidth, height: nil)
+        let visible = subviews.map { $0.sizeThatFits(proposedItem).height }
+        let heights = measurements.withLock { state in
+            if state.width != columnWidth {
+                state.width = columnWidth
+                state.heights.removeAll(keepingCapacity: true)
+            }
+            for (index, height) in zip(range, visible) { state.heights[index] = height }
+            return ratios.indices.map { state.heights[$0] ?? columnWidth / ratios[$0] }
+        }
         return GalleryMosaicGeometry(width: width, columns: columns, style: style,
-            itemHeights: subviews.map { $0.sizeThatFits(proposedItem).height })
+            itemHeights: heights, placementRatios: placementRatios)
     }
 
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache) -> CGSize {
@@ -33,7 +142,9 @@ struct GalleryMosaicLayout: Layout {
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache) {
         let measured = cache.width == bounds.width ? cache.plan : nil
         let plan = measured ?? plan(width: bounds.width, subviews: subviews)
-        for (subview, frame) in zip(subviews, plan.frames) {
+        measurements.withLock { $0.plan = plan }
+        guard range.upperBound <= plan.frames.count else { return }
+        for (subview, frame) in zip(subviews, plan.frames[range]) {
             subview.place(at: CGPoint(x: bounds.minX + frame.minX, y: bounds.minY + frame.minY),
                           anchor: .topLeading, proposal: ProposedViewSize(width: frame.width, height: nil))
         }
@@ -44,9 +155,59 @@ enum GalleryCollectionRowID: Hashable {
     case artwork
 }
 
+/// A mosaic already virtualizes its own tiles. In a paginated List it
+/// becomes one self-sizing row, and growing that row can move the visible
+/// region by the height of the entire next page.
+struct GalleryRows<Rows: View>: View {
+    let paginatedMosaic: Bool
+    @ViewBuilder let rows: () -> Rows
+    @State private var bouncingHeight: CGFloat?
+
+    var body: some View {
+        if paginatedMosaic {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 0) { rows() }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 4)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxHeight: bouncingHeight, alignment: .top)
+            }
+            // A response during overscroll must not move the end of the
+            // scroll view while UIKit is still springing back to it.
+            .onScrollGeometryChange(for: CGFloat?.self) { geometry in
+                let height = geometry.contentSize.height
+                // At rest the visible rect extends under the tab bar.
+                // Reaching the footer without a gesture has no idle transition.
+                let bottom = geometry.visibleRect.maxY - geometry.contentInsets.bottom
+                return geometry.contentOffset.y > 0 && bottom > height + 0.5 ? height : nil
+            } action: { _, height in
+                bouncingHeight = height
+            }
+            .onScrollPhaseChange { _, phase in
+                if phase == .idle { bouncingHeight = nil }
+            }
+        } else {
+            List { rows() }
+        }
+    }
+}
+
+extension View {
+    @ViewBuilder func galleryPaginationFooter(in presentation: GalleryFeedPresentation) -> some View {
+        if presentation == .list {
+            listRowSeparator(.hidden).listRowBackground(Color.clear)
+        } else {
+            // Match the plain List footer and the gap below the last mosaic row.
+            padding(.vertical, 11).padding(.top, 8)
+        }
+    }
+}
+
 struct GalleryCollectionList<Source: Equatable, Content: View>: View {
     let source: Source
     var searching = false
+    var paginated = false
     var didAppear: (@MainActor () -> Void)? = nil
     @ViewBuilder let content: (GalleryFeedPresentation, GalleryFeedViewport) -> Content
     @ObservedObject private var preferences = PreferencesStore.shared
@@ -62,7 +223,7 @@ struct GalleryCollectionList<Source: Equatable, Content: View>: View {
     var body: some View {
         let presentation = presented ?? preferred
         ScrollViewReader { proxy in
-            List { content(presentation, viewport) }
+            GalleryRows(paginatedMosaic: paginated && presentation != .list) { content(presentation, viewport) }
                 .onAppear { restore(presentation, with: proxy) }
                 .onChange(of: searching) { _, active in
                     viewport.searchChanged(active: active, in: presentation)
@@ -77,8 +238,12 @@ struct GalleryCollectionList<Source: Equatable, Content: View>: View {
                         }.frame(width: 0, height: 0)
                     }
                 }
+                .onScrollGeometryChange(for: Int.self) { Int($0.contentOffset.y / 44) } action: { _, _ in
+                    viewport.scheduleCovers()
+                }
                 .onScrollPhaseChange { _, phase in
                     if phase == .tracking || phase == .interacting { viewport.discardRestore() }
+                    if phase == .idle { viewport.scheduleCovers() }
                 }
         }
         .onChange(of: preferred, initial: true) { _, next in
@@ -114,7 +279,6 @@ struct GalleryMosaicTile<Menu: View>: View {
     let openResolvedDetail: ((GallerySummary) -> Void)?
     let menu: () -> Menu
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
-    @State private var visible = false
     @State private var measuredCover: MeasuredCover?
 
     private struct MeasuredCover: Equatable {
@@ -146,7 +310,7 @@ struct GalleryMosaicTile<Menu: View>: View {
         self.menu = menu
         let key = PreviewBitmapKey(url: summary.coverURL, scope: scope, size: nil, offset: nil, imagePageURL: nil)
         previewKey = key
-        initialSize = GalleryMosaicCoverSizes.shared.sizes.value(for: key)
+        initialSize = GalleryMosaicCoverSizes.shared.sizes.value(for: key) ?? summary.coverSize
     }
 
     private var language: String? { GalleryLanguageBadge.code(for: summary.listTags ?? []) }
@@ -163,7 +327,7 @@ struct GalleryMosaicTile<Menu: View>: View {
     private var isTaggedWebtoon: Bool { summary.knownWebtoon == true }
 
     var body: some View {
-        GalleryTitleView(summary: summary, scope: scope, loadsMissingTitles: loadsMissingTitles && visible,
+        GalleryTitleView(summary: summary, scope: scope, loadsMissingTitles: loadsMissingTitles,
                          waitsForJapaneseTitle: loadsMissingTitles, waitingForExternalTitle: waitingForExternalTitle,
                          titleAndSource: { title, sourceTitles in
             let activateDetail = {
@@ -201,11 +365,6 @@ struct GalleryMosaicTile<Menu: View>: View {
                 coverButton(title: title, action: activateDetail)
             }
         })
-        .onGeometryChange(for: Bool.self) { geometry in
-            geometry.isInPreviewViewport()
-        } action: { isVisible in
-            if loadsMissingTitles { visible = isVisible }
-        }
     }
 
     private func coverButton(title: String, action: @escaping () -> Void) -> some View {
@@ -255,9 +414,9 @@ struct GalleryMosaicTile<Menu: View>: View {
 
     private func rememberCover(_ size: PixelSize) {
         let measured = MeasuredCover(key: previewKey, size: size)
-        guard measuredCover != measured else { return }
-        measuredCover = measured
+        guard knownCoverSize != size else { return }
         GalleryMosaicCoverSizes.shared.sizes.insert(size, for: previewKey, cost: 1)
+        if style == .waterfall { measuredCover = measured }
     }
 }
 

@@ -7,6 +7,79 @@ import Testing
 @testable import ErosServices
 
 @Suite struct PageCacheTests {
+    @Test @MainActor func detailAndFirstPreviewsShareThePageAndRefreshUsesFreshData() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let fixture = try sample()
+        let sessions = MutableSessionProvider(fixture.state)
+        let wire = FixtureTransport(scenario: FixtureScenario())
+        let client = HTTPClient(transport: wire, policy: FixtureTransport.policy)
+        let repository = LiveGalleryRepository(client: client, sessions: sessions, policy: FixtureTransport.policy,
+                                               pageCache: PageCache(root: root))
+        let model = GalleryDetailViewModel(repository: repository)
+        let request = fixture.request
+        await model.load(reference: request.reference, scope: request.scope)
+        let firstCount = await wire.requestCount
+        #expect(firstCount == 1)
+        try #require(model.detail != nil && !model.thumbnails.isEmpty)
+        let thumbnails = model.thumbnails
+        let previous = model.context
+        await model.load(reference: request.reference, scope: request.scope)
+        #expect(model.context != previous && model.thumbnails == thumbnails)
+        #expect(await wire.requestCount == firstCount)
+        await model.refresh(reference: request.reference, scope: request.scope)
+        #expect(await wire.requestCount == 2)
+        #expect(model.error == nil && model.thumbnails == thumbnails)
+    }
+
+    @Test @MainActor func brokenFirstGridDoesNotLoseDetailOrRepeatGETUntilRetry() async throws {
+        let fixture = try sample()
+        let wire = RevalidatingGalleryTransport()
+        await wire.hideGrid(true)
+        let repository = LiveGalleryRepository(client: HTTPClient(transport: wire, policy: FixtureTransport.policy),
+            sessions: MutableSessionProvider(fixture.state), policy: FixtureTransport.policy)
+        let model = GalleryDetailViewModel(repository: repository)
+        await model.load(reference: fixture.request.reference, scope: fixture.request.scope)
+        #expect(model.detail != nil && model.error == nil)
+        #expect(model.thumbnailError == .parseMismatch)
+        #expect(await wire.successfulCount == 1)
+        await wire.hideGrid(false)
+        await model.loadMore()
+        #expect(model.thumbnailError == nil && model.thumbnails.count == 1)
+        #expect(await wire.successfulCount == 2)
+        let snapshot = model.context
+        await wire.hideGrid(true)
+        await model.refresh(reference: fixture.request.reference, scope: fixture.request.scope)
+        #expect(model.context == snapshot && model.thumbnails.count == 1)
+        #expect(model.error == .parseMismatch)
+        #expect(await wire.successfulCount == 3)
+    }
+
+    @Test @MainActor func preferredSiteSuppliesBothFirstBatchAndItsCursor() async throws {
+        let account = AccountID(UUID())
+        let ex = try sample(account: account, site: .ex)
+        let eh = try sample(account: account)
+        let main = MutableSessionProvider(ex.state)
+        let wire = PaginatedThumbnailTransport(firstPageQuery: nil)
+        let client = HTTPClient(transport: wire, policy: FixtureTransport.policy)
+        let original = LiveGalleryRepository(client: client, sessions: main, policy: FixtureTransport.policy)
+        let preferred = LiveGalleryRepository(client: client, sessions: MutableSessionProvider(eh.state),
+                                               policy: FixtureTransport.policy)
+        let router = GalleryDetailRouter(sessions: main) { _ in
+            GalleryDetailReadSource(request: eh.request, repository: preferred)
+        }
+        let model = GalleryDetailViewModel(repository: original, router: router)
+        await model.load(reference: ex.request.reference, scope: ex.request.scope)
+        #expect(model.detail?.summary.reference == ex.request.reference)
+        #expect(model.next?.context.scope == eh.request.scope)
+        #expect(model.next?.context.queryID == model.context?.queryID)
+        #expect(await wire.queries == [nil])
+        await model.loadMore()
+        #expect(model.thumbnails.map(\.page.index.value) == [0, 1])
+        #expect(model.thumbnails.allSatisfy { $0.page.reference == eh.request.reference })
+        #expect(await wire.queries == [nil, "p=1"])
+    }
+
     @Test func slidingExpiryClearIsolationAndLateReplies() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -385,6 +458,8 @@ private actor RevalidatingGalleryTransport: HTTPTransport {
     private(set) var requestHosts: [String] = []
     private var failure: AppError?
     private var control = "no-cache"
+    private var hidesGrid = false
+    func hideGrid(_ value: Bool) { hidesGrid = value }
 
     func failWith(_ value: AppError?) {
         failure = value
@@ -399,7 +474,7 @@ private actor RevalidatingGalleryTransport: HTTPTransport {
         let html = """
         <html><body><h1 id='gn'>Controlled gallery \(gid)</h1>
         <div id='gdd'><table><tr><td>Length:</td><td>1 page</td></tr></table></div>
-        <div id='gdt'><div class='gdtl'><a href='/s/demoimage/\(gid)-1'>
+        <div id='\(hidesGrid ? "other" : "gdt")'><div class='gdtl'><a href='/s/demoimage/\(gid)-1'>
         <img alt='1' src='https://media.demo.invalid/fixture.png'>
         </a></div></div>
         </body></html>

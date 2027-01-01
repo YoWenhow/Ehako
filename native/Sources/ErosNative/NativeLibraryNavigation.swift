@@ -77,17 +77,26 @@ private struct LibraryRouteContainer: UIViewControllerRepresentable {
     let root: AnyView
     let detail: (OnlineRoute, LibraryDetailInput) -> AnyView
 
+    @Environment(\.colorScheme) private var colorScheme
+
+    // These hosts receive an environment snapshot, including on a system-only appearance change.
+    private func hostedEnvironment(_ context: Context) -> EnvironmentValues {
+        var values = context.environment
+        values.colorScheme = colorScheme
+        return values
+    }
+
     func makeCoordinator() -> Coordinator { Coordinator() }
 
     func makeUIViewController(context: Context) -> UINavigationController {
         let controller = UINavigationController()
         controller.setNavigationBarHidden(true, animated: false)
-        context.coordinator.install(controller, input: self, environment: context.environment)
+        context.coordinator.install(controller, input: self, environment: hostedEnvironment(context))
         return controller
     }
 
     func updateUIViewController(_ controller: UINavigationController, context: Context) {
-        context.coordinator.update(controller, input: self, environment: context.environment)
+        context.coordinator.update(controller, input: self, environment: hostedEnvironment(context))
     }
 
     static func dismantleUIViewController(_ controller: UINavigationController, coordinator: Coordinator) {

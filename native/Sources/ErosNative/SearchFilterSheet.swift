@@ -334,7 +334,7 @@ struct SearchCategoryTag: View {
         let shape = RoundedRectangle(cornerRadius: 8)
         let color = GalleryCategoryPalette.color(for: category.rawValue, scheme: scheme) ?? Color.secondary
         let fill = contrast == .increased ? Color.primary : color
-        let foreground: Color = selected ? (contrast == .increased ? Color(uiColor: .systemBackground) : GalleryCategoryPalette.foreground(for:category.rawValue, scheme:scheme)) : .primary
+        let foreground: Color = selected ? (contrast == .increased ? Color(uiColor: .systemBackground) : .white) : .primary
 
         return Button(action: toggle) {
             shape.fill(selected ? fill : fill.opacity(0.12))

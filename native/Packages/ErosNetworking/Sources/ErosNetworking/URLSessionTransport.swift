@@ -85,18 +85,19 @@ final class ForegroundResponseDelegate: NSObject, URLSessionDataDelegate, @unche
     }
 }
 
-public final class URLSessionTransport: HTTPTransport, Sendable {
-    // A pool owns only connections and the task-to-receiver map. Credentials, validation
-    // and response cookies remain attached to the requesting transport.
-    private final class Pool: Sendable {
-        let delegate = ForegroundResponseDelegate()
-        let session: URLSession
-        init(_ configuration: URLSessionConfiguration) {
-            session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
-        }
-        deinit { session.invalidateAndCancel() }
+// A pool owns only connections and the task-to-receiver map. Credentials, validation
+// and response cookies remain attached to the requesting transport.
+final class ForegroundConnectionPool: Sendable {
+    let delegate = ForegroundResponseDelegate()
+    let session: URLSession
+    init(_ configuration: URLSessionConfiguration) {
+        session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
     }
-    private let pool: Pool
+    deinit { session.invalidateAndCancel() }
+}
+
+public final class URLSessionTransport: HTTPTransport, Sendable {
+    private let pool: ForegroundConnectionPool
     private let startupLimits: (request: TimeInterval, resource: Duration)?
     private let policy: NetworkPolicy
     private let credentials: (any RequestCredentials)?
@@ -116,7 +117,7 @@ public final class URLSessionTransport: HTTPTransport, Sendable {
         config.timeoutIntervalForRequest = requestTimeout
         config.timeoutIntervalForResource = resourceTimeout
         config.httpMaximumConnectionsPerHost = 3
-        pool = Pool(config)
+        pool = ForegroundConnectionPool(config)
         htmlGate = RequestGate(limit: 2)
         startupLimits = nil
     }
